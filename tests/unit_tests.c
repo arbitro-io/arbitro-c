@@ -620,23 +620,59 @@ ARB_TEST(test_service_worker_is_queue_reply_is_fanout) {
     arbitro_consumer_cfg_t worker;
     arbitro_consumer_cfg_t reply;
 
-    arb__svc_worker_cfg(&worker, "_svc-a-worker-1", "_svc-a-worker",
+    arb__svc_worker_cfg(&worker, "_svc-a-worker_64x30000", "_svc-a-worker",
                         "_svc.a.m.>", 64);
-    arb__svc_reply_cfg(&reply, "_svc-a-reply-1", "_svc.a._r.1.>", 64);
+    arb__svc_reply_cfg(&reply, "_svc-a-reply", "_svc.a._r.>");
 
     ARB_ASSERT_EQ(worker.fanout, 0);
     ARB_ASSERT_EQ(arb__test_deliver_mode(&worker, "_svc-a"), 1);
+    ARB_ASSERT_EQ(worker.max_inflight, 64);
 
-    /* Per-instance name, service-wide group: sharing the name collapses every
-       instance onto one consumer id and only the last to subscribe is fed. */
-    ARB_ASSERT_EQ(strcmp(worker.name, "_svc-a-worker-1"), 0);
-    ARB_ASSERT_EQ(strcmp(worker.group, "_svc-a-worker"), 0);
-
-    /* Replies must stay per-instance: a shared queue would let a sibling
-       instance steal a reply this instance is waiting on. */
+    /* In a queue a sibling would take the reply that this instance waits for. */
     ARB_ASSERT_EQ(reply.fanout, 1);
     ARB_ASSERT_EQ(arb__test_deliver_mode(&reply, "_svc-a"), 0);
-    ARB_ASSERT_EQ(strcmp(reply.group, "_svc-a-reply-1"), 0);
+    ARB_ASSERT_EQ(reply.max_inflight, 0);
+    ARB_PASS();
+}
+
+static void arb__test_handler(arbitro_service_t *svc, int at, const char *method) {
+    svc->handlers[at].method_len = strlen(method);
+    memcpy(svc->handlers[at].method, method, svc->handlers[at].method_len + 1);
+    svc->handlers[at].handler = (arbitro_svc_handler)1;
+}
+
+static const char *arb__test_who(const arbitro_service_t *svc, const char *method) {
+    const arb_handler_t *h = arb__handler_of(svc, (const uint8_t *)method, strlen(method));
+    return h ? h->method : "";
+}
+
+static uint64_t arb__test_number(const char *subject) {
+    return arb__reply_number((const uint8_t *)subject, strlen(subject));
+}
+
+ARB_TEST(test_number_of_a_reply) {
+    ARB_ASSERT_EQ(arb__test_number("_svc.a._r.00ff.12"), 12);
+    ARB_ASSERT_EQ(arb__test_number("_svc.a._r.00ff.x12"), 0);
+    ARB_ASSERT_EQ(arb__test_number("_svc.a._r.00ff.12x"), 0);
+    ARB_ASSERT_EQ(arb__test_number("_svc.a._r.00ff."), 0);
+    ARB_ASSERT_EQ(arb__test_number("12"), 0);
+    ARB_ASSERT_EQ(arb__test_number(""), 0);
+    ARB_PASS();
+}
+
+ARB_TEST(test_handler_of_a_method) {
+    arbitro_service_t svc;
+    memset(&svc, 0, sizeof(svc));
+    arb__test_handler(&svc, 1, "get");
+    arb__test_handler(&svc, 2, "get.old.first");
+    arb__test_handler(&svc, 3, "get.old");
+    ARB_ASSERT_EQ(strcmp(arb__test_who(&svc, "get"), "get"), 0);
+    ARB_ASSERT_EQ(strcmp(arb__test_who(&svc, "get.new"), "get"), 0);
+    ARB_ASSERT_EQ(strcmp(arb__test_who(&svc, "get.old"), "get.old"), 0);
+    ARB_ASSERT_EQ(strcmp(arb__test_who(&svc, "get.old.last"), "get.old"), 0);
+    ARB_ASSERT_EQ(strcmp(arb__test_who(&svc, "get.old.first.x"), "get.old.first"), 0);
+    ARB_ASSERT_EQ(strcmp(arb__test_who(&svc, "get_all"), ""), 0);
+    ARB_ASSERT_EQ(strcmp(arb__test_who(&svc, "ge"), ""), 0);
     ARB_PASS();
 }
 

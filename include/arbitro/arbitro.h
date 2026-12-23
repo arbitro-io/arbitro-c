@@ -488,6 +488,9 @@ int  arbitro_publish_delayed_sync_with_id(arbitro_client_t *c, uint32_t stream_i
                                           const uint8_t *payload, uint32_t payload_len,
                                           uint64_t delay_ms, uint64_t *out_seq);
 
+/* Asks a service and waits for its reply, at most `timeout_ms` in all.
+   ARBITRO_ERR_TOOLARGE: the reply has `*out_len` bytes, and `out_buf` the first
+   `out_cap` of them. ARBITRO_ERR_BROKER: the broker did not take the request. */
 int  arbitro_request(arbitro_client_t *c, const char *service,
                      const char *method,
                      const uint8_t *payload, uint32_t payload_len,
@@ -517,16 +520,25 @@ typedef struct arbitro_request {
     uint32_t       consumer_id;
 } arbitro_request_t;
 
+/* The room that a handler has for its reply. */
+#define ARBITRO_SERVICE_REPLY_MAX 8192
+
 /**
  * Handler for incoming service requests.
  *
- * The handler writes any reply payload into `out_buf` (up to `out_cap` bytes)
- * and sets `*out_len` to the number of bytes written.
+ * The handler writes any reply payload into `out_buf` (up to `out_cap` bytes,
+ * which is ARBITRO_SERVICE_REPLY_MAX) and sets `*out_len` to the number of
+ * bytes written.
  *
  * Return value:
  *   ARBITRO_OK (0)      — framework replies (if `has_reply` and `*out_len > 0`)
  *                          and acks the delivery.
- *   negative error code — framework nacks the delivery for redelivery.
+ *   negative error code — the request comes again after 250 ms, to this
+ *                          instance or to another one. So does a request that
+ *                          no handler is registered for.
+ *
+ * A request that is not finished when its instance dies goes to another one: a
+ * handler has to stand being called twice for the same request.
  *
  * The framework guarantees exactly one ack or nack per invocation. The handler
  * must not call arbitro_msg_ack/nack/reply — that responsibility now belongs
@@ -536,11 +548,22 @@ typedef int (*arbitro_svc_handler)(const arbitro_request_t *req,
                                    uint8_t *out_buf, uint32_t out_cap,
                                    uint32_t *out_len, void *userdata);
 
+/* Start the same service in as many processes and languages as you like: they
+   share its requests, and each gets the replies to its own. `name` has at most
+   58 characters. `max_inflight` is for all instances together, 0 to 65535, and
+   0 means no limit. */
 int  arbitro_service_create(arbitro_client_t *c, const char *name,
                             uint32_t max_inflight,
                             arbitro_service_t **out_svc);
+/* `get` also answers `get.<anything>`, unless a longer name fits better. Again
+   for the same method: the new handler takes the place of the old one. */
 int  arbitro_service_handle(arbitro_service_t *svc, const char *method,
                             arbitro_svc_handler handler, void *userdata);
+/* ARBITRO_ERR_NOTFOUND if there is no handler for exactly this name. */
+int  arbitro_service_unhandle(arbitro_service_t *svc, const char *method);
+/* Call it before arbitro_client_close. A request that waits ends with
+   ARBITRO_ERR_CLOSED. Inside a handler of this service it is fine as well: what
+   the handler returns is still sent. */
 void arbitro_service_destroy(arbitro_service_t *svc);
 const char *arbitro_service_name(const arbitro_service_t *svc);
 uint32_t    arbitro_service_stream_id(const arbitro_service_t *svc);

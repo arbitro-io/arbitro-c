@@ -513,11 +513,13 @@ typedef struct {
 } arb_stream_cache_t;
 
 typedef struct {
+    const arbitro_service_t *svc;
     uint64_t corr_id;
     uint8_t *out;
     uint32_t cap;
     uint32_t len;
     int      done;
+    int      err;
     int      in_use;
 } arb_waiter_t;
 
@@ -631,7 +633,8 @@ struct arbitro_client {
     void        *tls_ssl;
 
     arbitro_service_t *default_svc;
-    uint64_t     default_svc_fail_until_ms;
+    /* Not 0 while a call makes several requests: when it has to be done. */
+    uint64_t     steps_until;
 };
 
 /* ═══════════════════════════════════════════════════════════════════════════ */
@@ -1342,9 +1345,23 @@ static int arb__told(int rc) {
     return rc == ARB_GONE ? ARBITRO_ERR_CLOSED : rc;
 }
 
+/* No callback runs between the requests that follow: it might close the client under them. */
+static uint64_t arb__steps_begin(arbitro_client_t *c, uint64_t until) {
+    uint64_t outer = c->steps_until;
+    if (outer == 0 || until < outer) c->steps_until = until;
+    return outer;
+}
+
+static void arb__steps_end(arbitro_client_t *c, uint64_t outer) {
+    c->steps_until = outer;
+}
+
 /* On ARB_GONE the caller may not touch the client any more. */
 static int arb__answer(arbitro_client_t *c, arb_pending_t *p, uint64_t *out_value) {
-    int rc = arb__await(c, p, ARB_CALLS, arb__now_ms() + c->request_timeout_ms);
+    uint64_t until = arb__now_ms() + c->request_timeout_ms;
+    int rc;
+    if (c->steps_until != 0 && c->steps_until < until) until = c->steps_until;
+    rc = arb__await(c, p, c->steps_until != 0 ? ARB_HOLDS : ARB_CALLS, until);
     if (rc == ARB_GONE) return rc;
     if (!p->done) arb__out_cancel(c, p->seq);
     if (rc == ARBITRO_OK && out_value) *out_value = p->value;
@@ -1696,16 +1713,20 @@ static void arb__sub_close(arbitro_client_t *c, uint32_t sub_id) {
     if (s) s->active = 0;
 }
 
+/* Names one subscription: the others of its consumer stay. */
+static size_t arb__one_sub_body(uint8_t *buf, size_t cap, uint32_t consumer_id, uint32_t sub_id) {
+    arb_json_t j;
+    arb__json_begin(&j, buf, cap);
+    arb__json_field_u32(&j, "consumer_id", consumer_id);
+    arb__json_field_u32(&j, "subscription_id", sub_id);
+    return arb__json_end(&j);
+}
+
 /* A subscribe that was given up may still be opened: the broker would deliver to nobody. */
 static void arb__sub_give_up(arbitro_client_t *c, uint32_t consumer_id, uint32_t sub_id) {
     uint8_t text[96], *body;
-    arb_json_t j;
-    size_t len;
+    size_t len = arb__one_sub_body(text, sizeof(text), consumer_id, sub_id);
     arb__sub_close(c, sub_id);
-    arb__json_begin(&j, text, sizeof(text));
-    arb__json_field_u32(&j, "consumer_id", consumer_id);
-    arb__json_field_u32(&j, "subscription_id", sub_id);
-    len = arb__json_end(&j);
     if (arb__out(c, ARB_ACT_UNSUBSCRIBE, 0, 0, (uint32_t)len, c->next_seq++, 0, &body) == ARBITRO_OK)
         memcpy(body, text, len);
 }
@@ -2159,8 +2180,7 @@ static int arb__take_replies(arbitro_client_t *c, uint8_t *frame, size_t *len) {
         if (rc != ARBITRO_OK) return rc;
         s = arb__find_sub(c, msg.sub_id);
         if (s && s->cb == arb__svc_on_reply) {
-            c->m_deliveries_recv++;
-            s->cb(&msg, s->ud);
+            arb__deliver(c, &msg);
             continue;
         }
         if (keep != at) memmove(body + keep, body + at, off - at);
@@ -3064,47 +3084,49 @@ int arbitro_publish_delayed_sync(arbitro_client_t *c, uint32_t stream_id,
 /* Service struct definitions (needed by request path)                        */
 /* ═══════════════════════════════════════════════════════════════════════════ */
 
-#define ARB_MAX_HANDLERS 32
+#define ARB_MAX_HANDLERS    32
+/* `_svc-<name>` has to be the name of a stream. */
+#define ARB_SVC_NAME_MAX    58
+#define ARB_SVC_MAX_AGE_MS  3600000u
+#define ARB_SVC_ACK_WAIT_MS 30000u
+/* Until a request that could not be handled comes again. */
+#define ARB_SVC_RETRY_MS    250u
+/* Whoever only asks shares its consumer: a name for each client would leave a stream for each. */
+#define ARB_SVC_REQUESTER   "rq"
 
 typedef struct {
-    char method[64];
+    char                method[128];
+    size_t              method_len;
     arbitro_svc_handler handler;
-    void *userdata;
-    int active;
+    void               *userdata;
 } arb_handler_t;
 
 struct arbitro_service {
     arbitro_client_t *client;
-    char              name[64];
+    char              name[ARB_SVC_NAME_MAX + 1];
     uint32_t          stream_id;
-    uint32_t          worker_consumer_id;
-    uint32_t          reply_consumer_id;
-    uint32_t          instance_id;
+    /* No other instance has it, in no other process either. */
+    uint64_t          instance;
+    int               in_handler;
+    int               ended;
     arb_handler_t     handlers[ARB_MAX_HANDLERS];
 };
-
-static uint32_t arb__next_svc_instance_id(void) {
-    static uint32_t counter = 0;
-    counter++;
-    if (counter == 0) counter = 1;
-    return counter;
-}
 
 /* ═══════════════════════════════════════════════════════════════════════════ */
 /* Correlated request                                                         */
 /* ═══════════════════════════════════════════════════════════════════════════ */
 
-static arb_waiter_t *arb__waiter_alloc(arbitro_client_t *c, uint64_t corr_id,
+static arb_waiter_t *arb__waiter_alloc(const arbitro_service_t *svc, uint64_t corr_id,
                                        uint8_t *out, uint32_t cap) {
+    arbitro_client_t *c = svc->client;
     int i;
-    if (!c) return NULL;
     for (i = 0; i < ARB_MAX_WAITERS; i++) {
         if (!c->waiters[i].in_use) {
+            memset(&c->waiters[i], 0, sizeof(arb_waiter_t));
+            c->waiters[i].svc = svc;
             c->waiters[i].corr_id = corr_id;
             c->waiters[i].out = out;
-            c->waiters[i].cap = cap;
-            c->waiters[i].len = 0;
-            c->waiters[i].done = 0;
+            c->waiters[i].cap = out ? cap : 0;
             c->waiters[i].in_use = 1;
             return &c->waiters[i];
         }
@@ -3125,29 +3147,59 @@ static arb_waiter_t *arb__waiter_find(arbitro_client_t *c, uint64_t corr_id) {
     return NULL;
 }
 
-static int arb__send_pub_with_reply(arbitro_client_t *c, uint32_t stream_id,
-                                    const uint8_t *subject, uint16_t subject_len,
-                                    const uint8_t *reply_to, uint16_t reply_len,
-                                    const uint8_t *msg_id, uint16_t msg_id_len,
-                                    const uint8_t *payload, uint32_t payload_len) {
+typedef struct {
+    char           subject[ARBITRO_MAX_SUBJECT_LEN + 1];
+    uint16_t       subject_len;
+    uint32_t       stream_id;
+    uint8_t        reply_to[ARBITRO_MAX_SUBJECT_LEN + 1];
+    uint32_t       reply_to_len;
+    const uint8_t *msg_id;
+    uint16_t       msg_id_len;
+    const uint8_t *payload;
+    uint32_t       payload_len;
+} arb_call_t;
+
+/* Asks the broker for the stream of `target` the first time. */
+static int arb__call_to(arbitro_client_t *c, const char *target, const char *method,
+                        arb_call_t *call) {
+    char stream[128];
+    int n = snprintf(call->subject, sizeof(call->subject), "_svc.%s.m.%s", target, method);
+    if (n < 0 || (size_t)n >= sizeof(call->subject)) return ARBITRO_ERR_ARG;
+    call->subject_len = (uint16_t)n;
+    n = snprintf(stream, sizeof(stream), "_svc-%s", target);
+    if (n < 0 || (size_t)n >= sizeof(stream)) return ARBITRO_ERR_ARG;
+    return arbitro_resolve_stream_id(c, stream, &call->stream_id);
+}
+
+static int arb__call_reply_to(const arbitro_service_t *svc, uint64_t corr_id, arb_call_t *call) {
+    char subject[128];
+    int n = snprintf(subject, sizeof(subject), "_svc.%s._r.%016llx.%llu", svc->name,
+                     (unsigned long long)svc->instance, (unsigned long long)corr_id);
+    if (n < 0 || (size_t)n >= sizeof(subject)) return ARBITRO_ERR_ARG;
+    return arb__replyto_encode(call->reply_to, sizeof(call->reply_to), svc->stream_id,
+                               (const uint8_t *)subject, (uint16_t)n, &call->reply_to_len);
+}
+
+static int arb__call_send(arbitro_client_t *c, const arb_call_t *call, arb_pending_t **sent) {
     uint8_t *at;
-    int rc = arb__send_publish(c, ARB_ACT_PUBLISH_WITH_REPLY, 0,
-                               12 + (uint64_t)subject_len + reply_len + msg_id_len + payload_len,
-                               &at);
+    int rc = arb__ask_publish(c, ARB_ACT_PUBLISH_WITH_REPLY, 0,
+                              12 + (uint64_t)call->subject_len + call->reply_to_len +
+                                  call->msg_id_len + call->payload_len, sent, &at);
     if (rc != ARBITRO_OK) return rc;
-    arb__put_u32(at, stream_id);
-    arb__put_u16(at + 4, subject_len);
-    arb__put_u16(at + 6, reply_len);
-    arb__put_u16(at + 8, msg_id_len);
+    arb__put_u32(at, call->stream_id);
+    arb__put_u16(at + 4, call->subject_len);
+    arb__put_u16(at + 6, (uint16_t)call->reply_to_len);
+    arb__put_u16(at + 8, call->msg_id_len);
     arb__put_u16(at + 10, 0);
     at += 12;
-    memcpy(at, subject, subject_len);
-    at += subject_len;
-    memcpy(at, reply_to, reply_len);
-    at += reply_len;
-    if (msg_id_len > 0) memcpy(at, msg_id, msg_id_len);
-    at += msg_id_len;
-    if (payload_len > 0) memcpy(at, payload, payload_len);
+    memcpy(at, call->subject, call->subject_len);
+    at += call->subject_len;
+    memcpy(at, call->reply_to, call->reply_to_len);
+    at += call->reply_to_len;
+    if (call->msg_id_len > 0) memcpy(at, call->msg_id, call->msg_id_len);
+    at += call->msg_id_len;
+    if (call->payload_len > 0) memcpy(at, call->payload, call->payload_len);
+    c->m_publishes_sent++;
     return ARBITRO_OK;
 }
 
@@ -3156,72 +3208,49 @@ static uint64_t arb__random(arbitro_client_t *c) {
     return arb__mix(c->random);
 }
 
-static arbitro_service_t *arb__ensure_default_svc(arbitro_client_t *c) {
-    char name[64];
-    int rc;
-    uint64_t now;
-
-    if (c->default_svc) return c->default_svc;
-
-    now = arb__now_ms();
-    if (c->default_svc_fail_until_ms > now)
-        return NULL;
-
-    snprintf(name, sizeof(name), "rq-%016llx", (unsigned long long)arb__random(c));
-    rc = arbitro_service_create(c, name, 256, &c->default_svc);
-    if (rc != ARBITRO_OK) {
-        c->default_svc_fail_until_ms = now + (uint64_t)c->request_timeout_ms;
-        return NULL;
+/* Until the reply is here, or the broker has refused the request. May return ARB_GONE. */
+static int arb__reply_await(arbitro_client_t *c, const arb_waiter_t *w, const arb_pending_t *sent,
+                            uint64_t until) {
+    while (!w->done) {
+        int rc = arb__turn(c, ARB_CALLS, until);
+        if (rc == ARB_GONE) return rc;
+        if (w->done) break;
+        if (rc != ARBITRO_OK) return rc;
+        if (sent->done && sent->err != ARBITRO_OK) return sent->err;
     }
-    c->default_svc_fail_until_ms = 0;
-    return c->default_svc;
+    return w->err;
 }
 
-static int arb__do_request(arbitro_service_t *my_svc,
-                           const char *target, const char *method,
-                           const uint8_t *msg_id, uint16_t msg_id_len,
-                           const uint8_t *payload, uint32_t payload_len,
-                           uint32_t timeout_ms,
+static int arb__do_request(arbitro_service_t *svc, const char *target, const char *method,
+                           arb_call_t *call, uint64_t until,
                            uint8_t *out_buf, uint32_t out_cap, uint32_t *out_len) {
-    arbitro_client_t *c = my_svc->client;
-    char subject[256], reply_subject[256], svc_stream[128];
-    uint8_t reply_to[256];
-    uint32_t reply_to_len, target_stream_id;
-    uint64_t corr_id = c->next_seq++, until;
+    arbitro_client_t *c = svc->client;
+    uint64_t corr_id = c->next_seq++, outer = arb__steps_begin(c, until);
+    arb_pending_t *sent;
     arb_waiter_t *w;
-    int n, r, rc;
-
-    n = snprintf(subject, sizeof(subject), "_svc.%s.m.%s", target, method);
-    if (n < 0 || (size_t)n >= sizeof(subject)) return ARBITRO_ERR_ARG;
-    r = snprintf(reply_subject, sizeof(reply_subject), "_svc.%s._r.%u.%llu", my_svc->name,
-                 (unsigned)my_svc->instance_id, (unsigned long long)corr_id);
-    if (r < 0 || (size_t)r >= sizeof(reply_subject)) return ARBITRO_ERR_ARG;
-    rc = arb__replyto_encode(reply_to, sizeof(reply_to), my_svc->stream_id,
-                             (const uint8_t *)reply_subject, (uint16_t)r, &reply_to_len);
-    if (rc != ARBITRO_OK) return rc;
-    if (snprintf(svc_stream, sizeof(svc_stream), "_svc-%s", target) >= (int)sizeof(svc_stream))
-        return ARBITRO_ERR_ARG;
-    rc = arbitro_resolve_stream_id(c, svc_stream, &target_stream_id);
+    int rc = arb__call_to(c, target, method, call);
+    arb__steps_end(c, outer);
+    if (rc == ARBITRO_OK) rc = arb__call_reply_to(svc, corr_id, call);
     if (rc != ARBITRO_OK) return rc;
 
-    w = arb__waiter_alloc(c, corr_id, out_buf, out_cap);
+    w = arb__waiter_alloc(svc, corr_id, out_buf, out_cap);
     if (!w) return ARBITRO_ERR_POOL;
-    c->m_requests_sent++;
-    rc = arb__send_pub_with_reply(c, target_stream_id, (const uint8_t *)subject, (uint16_t)n,
-                                  reply_to, (uint16_t)reply_to_len, msg_id, msg_id_len,
-                                  payload, payload_len);
-    until = arb__now_ms() + timeout_ms;
-    while (rc == ARBITRO_OK && !w->done) {
-        rc = arb__turn(c, ARB_CALLS, until);
+    rc = arb__call_send(c, call, &sent);
+    if (rc == ARBITRO_OK) {
+        c->m_requests_sent++;
+        rc = arb__reply_await(c, w, sent, until);
         if (rc == ARB_GONE) return ARBITRO_ERR_CLOSED;
+        if (rc == ARBITRO_ERR_BROKER) c->m_publish_errors++;
+        if (!sent->done) arb__out_cancel(c, sent->seq);
+        arb__pending_release(c, sent);
     }
-    if (w->done) {
-        rc = ARBITRO_OK;
-        if (out_len) *out_len = w->len;
-    }
+    if (w->done && out_len) *out_len = w->len;
     arb__waiter_release(w);
     return rc;
 }
+
+static int arb__svc_new(arbitro_client_t *c, const char *name, uint32_t max_inflight,
+                        int has_handlers, arbitro_service_t **out_svc);
 
 int arbitro_request_with_id(arbitro_client_t *c, const char *service,
                             const char *method,
@@ -3229,13 +3258,23 @@ int arbitro_request_with_id(arbitro_client_t *c, const char *service,
                             const uint8_t *payload, uint32_t payload_len,
                             uint32_t timeout_ms,
                             uint8_t *out_buf, uint32_t out_cap, uint32_t *out_len) {
-    arbitro_service_t *svc;
-    if (!c || !service || !method) return ARBITRO_ERR_ARG;
-    svc = arb__ensure_default_svc(c);
-    if (!svc) return ARBITRO_ERR_STATE;
-    return arb__do_request(svc, service, method, msg_id, msg_id_len,
-                           payload, payload_len,
-                           timeout_ms, out_buf, out_cap, out_len);
+    uint64_t until = arb__now_ms() + timeout_ms;
+    arb_call_t call;
+    if (!c || !service || !method || (msg_id_len > 0 && !msg_id) || (payload_len > 0 && !payload))
+        return ARBITRO_ERR_ARG;
+    if (!c->default_svc) {
+        uint64_t outer = arb__steps_begin(c, until);
+        int rc = arb__svc_new(c, ARB_SVC_REQUESTER, 0, 0, &c->default_svc);
+        arb__steps_end(c, outer);
+        if (rc != ARBITRO_OK) return rc;
+    }
+    memset(&call, 0, sizeof(call));
+    call.msg_id = msg_id;
+    call.msg_id_len = msg_id_len;
+    call.payload = payload;
+    call.payload_len = payload_len;
+    return arb__do_request(c->default_svc, service, method, &call, until,
+                           out_buf, out_cap, out_len);
 }
 
 int arbitro_request(arbitro_client_t *c, const char *service,
@@ -3251,56 +3290,86 @@ int arbitro_request(arbitro_client_t *c, const char *service,
 /* Service builder                                                            */
 /* ═══════════════════════════════════════════════════════════════════════════ */
 
-/* `_svc.<name>._r.<instance>.<number>` */
+/* The number at the end of `_svc.<name>._r.<instance>.<number>`, or 0, which no request has. */
+static uint64_t arb__reply_number(const uint8_t *subject, size_t len) {
+    const uint8_t *end = subject + len, *s = end;
+    uint64_t number = 0;
+    while (s > subject && s[-1] >= '0' && s[-1] <= '9') s--;
+    if (s == subject || s[-1] != '.') return 0;
+    for (; s < end; s++) number = number * 10 + (uint64_t)(*s - '0');
+    return number;
+}
+
+/* The filter lets only the replies of this instance through. */
 static void arb__svc_on_reply(arbitro_msg_t *msg, void *ud) {
-    arbitro_service_t *svc = (arbitro_service_t *)ud;
-    char mine[128];
-    int n = snprintf(mine, sizeof(mine), "_svc.%s._r.%u.", svc->name, (unsigned)svc->instance_id);
-    if (n > 0 && msg->subject_len > (size_t)n && memcmp(msg->subject, mine, (size_t)n) == 0) {
-        const uint8_t *s = msg->subject + n, *end = msg->subject + msg->subject_len;
-        uint64_t corr_id = 0;
-        arb_waiter_t *w;
-        for (; s < end && *s >= '0' && *s <= '9'; s++) corr_id = corr_id * 10 + (uint64_t)(*s - '0');
-        w = s == end ? arb__waiter_find(msg->client, corr_id) : NULL;
-        if (w) {
-            w->len = msg->data_len < w->cap ? msg->data_len : w->cap;
-            if (w->len > 0 && w->out) memcpy(w->out, msg->data, w->len);
-            w->done = 1;
-            msg->client->m_replies_recv++;
-        }
+    arb_waiter_t *w = arb__waiter_find(msg->client,
+                                       arb__reply_number(msg->subject, msg->subject_len));
+    if (w && w->svc == ud && !w->done) {
+        uint32_t fits = msg->data_len < w->cap ? msg->data_len : w->cap;
+        if (fits > 0) memcpy(w->out, msg->data, fits);
+        w->len = msg->data_len;
+        w->err = msg->data_len > w->cap ? ARBITRO_ERR_TOOLARGE : ARBITRO_OK;
+        w->done = 1;
+        msg->client->m_replies_recv++;
     }
     arbitro_msg_ack(msg);
 }
+
+/* `get` answers `get` and `get.<anything>`; of several the longest does. */
+static const arb_handler_t *arb__handler_of(const arbitro_service_t *svc,
+                                            const uint8_t *method, size_t len) {
+    const arb_handler_t *best = NULL;
+    int i;
+    for (i = 0; i < ARB_MAX_HANDLERS; i++) {
+        const arb_handler_t *h = &svc->handlers[i];
+        if (!h->handler || h->method_len > len || (best && h->method_len < best->method_len))
+            continue;
+        if (memcmp(h->method, method, h->method_len) != 0) continue;
+        if (h->method_len == len || method[h->method_len] == '.') best = h;
+    }
+    return best;
+}
+
+static int arb__svc_answer(const arb_handler_t *h, arbitro_msg_t *msg) {
+    uint8_t reply[ARBITRO_SERVICE_REPLY_MAX];
+    uint32_t len = 0;
+    arbitro_request_t req;
+    int rc;
+    req.subject     = msg->subject;
+    req.subject_len = msg->subject_len;
+    req.payload     = msg->data;
+    req.payload_len = msg->data_len;
+    req.has_reply   = msg->reply_len > 0;
+    req.seq         = msg->seq;
+    req.consumer_id = msg->consumer_id;
+    rc = h->handler(&req, reply, sizeof(reply), &len, h->userdata);
+    if (rc < 0) return rc;
+    if (len > sizeof(reply)) return ARBITRO_ERR_TOOLARGE;
+    if (!req.has_reply || len == 0) return ARBITRO_OK;
+    rc = arbitro_msg_reply(msg, reply, len);
+    /* Nobody can be reached at such an address, the next time neither. */
+    return rc == ARBITRO_ERR_PROTOCOL ? ARBITRO_OK : rc;
+}
+
+static void arb__svc_end(arbitro_service_t *svc);
 
 /* `_svc.<name>.m.<method>` */
 static void arb__svc_on_call(arbitro_msg_t *msg, void *ud) {
     arbitro_service_t *svc = (arbitro_service_t *)ud;
     size_t skip = 5 + strlen(svc->name) + 3;
-    int i;
-    if (msg->subject_len <= skip) { arbitro_msg_ack(msg); return; }
-    for (i = 0; i < ARB_MAX_HANDLERS; i++) {
-        arb_handler_t *h = &svc->handlers[i];
-        uint8_t reply_buf[8192];
-        uint32_t reply_len = 0;
-        arbitro_request_t req;
-        if (!h->active || strlen(h->method) != msg->subject_len - skip ||
-            memcmp(h->method, msg->subject + skip, msg->subject_len - skip) != 0)
-            continue;
-        req.subject     = msg->subject;
-        req.subject_len = msg->subject_len;
-        req.payload     = msg->data;
-        req.payload_len = msg->data_len;
-        req.has_reply   = (msg->reply_len > 0);
-        req.seq         = msg->seq;
-        req.consumer_id = msg->consumer_id;
-        if (h->handler(&req, reply_buf, sizeof(reply_buf), &reply_len, h->userdata) < 0) {
-            arbitro_msg_nack(msg);
-            return;
-        }
-        if (req.has_reply && reply_len > 0) arbitro_msg_reply(msg, reply_buf, reply_len);
-        break;
+    const arb_handler_t *h = NULL;
+    int rc = ARBITRO_ERR_NOTFOUND;
+    if (msg->subject_len > skip)
+        h = arb__handler_of(svc, msg->subject + skip, msg->subject_len - skip);
+    if (h) {
+        svc->in_handler = 1;
+        rc = arb__svc_answer(h, msg);
+        svc->in_handler = 0;
     }
-    arbitro_msg_ack(msg);
+    if (rc == ARBITRO_OK) arbitro_msg_ack(msg);
+    else arbitro_msg_nack_delay(msg, ARB_SVC_RETRY_MS);
+    /* Not before the ack: what is open when it leaves goes to another instance. */
+    if (svc->ended) arb__svc_end(svc);
 }
 
 static void arb__svc_worker_cfg(arbitro_consumer_cfg_t *ccfg, const char *name,
@@ -3312,111 +3381,162 @@ static void arb__svc_worker_cfg(arbitro_consumer_cfg_t *ccfg, const char *name,
     ccfg->group = group;
     ccfg->ack_policy = ARBITRO_ACK_EXPLICIT;
     ccfg->max_inflight = max_inflight;
-    ccfg->ack_wait_ms = 30000;
+    ccfg->ack_wait_ms = ARB_SVC_ACK_WAIT_MS;
 }
 
 static void arb__svc_reply_cfg(arbitro_consumer_cfg_t *ccfg, const char *name,
-                               const char *filter, uint32_t max_inflight) {
+                               const char *filter) {
     memset(ccfg, 0, sizeof(*ccfg));
     ccfg->name = name;
     ccfg->filter = filter;
-    ccfg->group = name;
     ccfg->ack_policy = ARBITRO_ACK_EXPLICIT;
     ccfg->fanout = 1;
-    ccfg->max_inflight = max_inflight;
-    ccfg->ack_wait_ms = 30000;
-    ccfg->deliver_policy = 1;
+    ccfg->ack_wait_ms = ARB_SVC_ACK_WAIT_MS;
+}
+
+static int arb__svc_listen(arbitro_service_t *svc, const char *stream,
+                           const arbitro_consumer_cfg_t *cfg, const char *filter,
+                           arbitro_msg_cb cb) {
+    uint32_t consumer = 0;
+    int rc = arbitro_consumer_upsert(svc->client, stream, cfg, &consumer);
+    if (rc != ARBITRO_OK) return rc;
+    return arbitro_subscribe_filter(svc->client, svc->stream_id, consumer,
+                                    (const uint8_t *)filter, (uint16_t)strlen(filter), cb, svc);
+}
+
+/* One consumer for all instances, and to each only what is for it. */
+static int arb__svc_hear_replies(arbitro_service_t *svc, const char *stream) {
+    arbitro_consumer_cfg_t cfg;
+    char name[128], all[128], mine[128];
+    snprintf(name, sizeof(name), "_svc-%s-reply", svc->name);
+    snprintf(all, sizeof(all), "_svc.%s._r.>", svc->name);
+    snprintf(mine, sizeof(mine), "_svc.%s._r.%016llx.>", svc->name,
+             (unsigned long long)svc->instance);
+    arb__svc_reply_cfg(&cfg, name, all);
+    return arb__svc_listen(svc, stream, &cfg, mine, arb__svc_on_reply);
+}
+
+/* One consumer for all, named after its settings: a new version may come with others. */
+static int arb__svc_join_workers(arbitro_service_t *svc, const char *stream,
+                                 uint32_t max_inflight) {
+    arbitro_consumer_cfg_t cfg;
+    char name[128], group[128], calls[128];
+    snprintf(group, sizeof(group), "_svc-%s-worker", svc->name);
+    snprintf(name, sizeof(name), "_svc-%s-worker_%ux%u", svc->name,
+             (unsigned)max_inflight, (unsigned)ARB_SVC_ACK_WAIT_MS);
+    snprintf(calls, sizeof(calls), "_svc.%s.m.>", svc->name);
+    arb__svc_worker_cfg(&cfg, name, group, calls, max_inflight);
+    return arb__svc_listen(svc, stream, &cfg, calls, arb__svc_on_call);
+}
+
+static int arb__svc_start(arbitro_service_t *svc, uint32_t max_inflight, int has_handlers) {
+    arbitro_stream_cfg_t cfg = {0};
+    char stream[128], all[128];
+    int rc;
+    snprintf(stream, sizeof(stream), "_svc-%s", svc->name);
+    snprintf(all, sizeof(all), "_svc.%s.>", svc->name);
+    cfg.subject_filter = all;
+    cfg.max_age_ms = ARB_SVC_MAX_AGE_MS;
+    cfg.replicas = 1;
+    rc = arbitro_stream_create(svc->client, stream, &cfg, &svc->stream_id);
+    if (rc == ARBITRO_OK) rc = arb__svc_hear_replies(svc, stream);
+    if (rc == ARBITRO_OK && has_handlers) rc = arb__svc_join_workers(svc, stream, max_inflight);
+    return rc;
+}
+
+static int arb__svc_new(arbitro_client_t *c, const char *name, uint32_t max_inflight,
+                        int has_handlers, arbitro_service_t **out_svc) {
+    arbitro_service_t *svc = (arbitro_service_t *)calloc(1, sizeof(arbitro_service_t));
+    uint64_t outer;
+    int rc;
+    if (!svc) return ARBITRO_ERR_NOMEM;
+    svc->client = c;
+    svc->instance = arb__random(c);
+    memcpy(svc->name, name, strlen(name) + 1);
+    outer = arb__steps_begin(c, UINT64_MAX);
+    rc = arb__svc_start(svc, max_inflight, has_handlers);
+    if (rc == ARBITRO_OK) *out_svc = svc;
+    else arb__svc_end(svc);
+    arb__steps_end(c, outer);
+    return rc;
 }
 
 int arbitro_service_create(arbitro_client_t *c, const char *name,
                            uint32_t max_inflight,
                            arbitro_service_t **out_svc) {
-    arbitro_service_t *svc;
-    arbitro_stream_cfg_t scfg = {0};
-    arbitro_consumer_cfg_t ccfg = {0};
-    char stream_name[128];
-    char stream_filter[128];
-    char worker_filter[128];
-    char worker_group[160];
-    char worker_name[160];
-    char reply_filter[160];
-    char reply_name[160];
-    int rc;
+    if (!c || !name || !name[0] || strlen(name) > ARB_SVC_NAME_MAX || max_inflight > 0xFFFF ||
+        !out_svc)
+        return ARBITRO_ERR_ARG;
+    return arb__svc_new(c, name, max_inflight, 1, out_svc);
+}
 
-    if (!c || !name || !name[0] || !out_svc) return ARBITRO_ERR_ARG;
-    svc = (arbitro_service_t *)calloc(1, sizeof(arbitro_service_t));
-    if (!svc) return ARBITRO_ERR_NOMEM;
-
-    svc->client = c;
-    svc->instance_id = arb__next_svc_instance_id();
-    snprintf(svc->name, sizeof(svc->name), "%s", name);
-
-    snprintf(stream_name,    sizeof(stream_name),    "_svc-%s", name);
-    snprintf(stream_filter,  sizeof(stream_filter),  "_svc.%s.>", name);
-    snprintf(worker_filter,  sizeof(worker_filter),  "_svc.%s.m.>", name);
-    snprintf(worker_group,   sizeof(worker_group),   "_svc-%s-worker", name);
-    snprintf(worker_name,    sizeof(worker_name),    "_svc-%s-worker-%u",
-             name, (unsigned)svc->instance_id);
-    snprintf(reply_filter,   sizeof(reply_filter),   "_svc.%s._r.%u.>",
-             name, (unsigned)svc->instance_id);
-    snprintf(reply_name,     sizeof(reply_name),     "_svc-%s-reply-%u",
-             name, (unsigned)svc->instance_id);
-
-    scfg.subject_filter = stream_filter;
-    scfg.max_age_ms = 3600000;
-    rc = arbitro_stream_upsert(c, stream_name, &scfg, &svc->stream_id);
-    if (rc != ARBITRO_OK) { free(svc); return rc; }
-
-    arb__svc_worker_cfg(&ccfg, worker_name, worker_group, worker_filter,
-                        max_inflight);
-    rc = arbitro_consumer_upsert(c, stream_name, &ccfg, &svc->worker_consumer_id);
-    if (rc != ARBITRO_OK) { free(svc); return rc; }
-
-    arb__svc_reply_cfg(&ccfg, reply_name, reply_filter, max_inflight);
-    rc = arbitro_consumer_upsert(c, stream_name, &ccfg, &svc->reply_consumer_id);
-    if (rc != ARBITRO_OK) { free(svc); return rc; }
-
-    rc = arbitro_subscribe_filter(c, svc->stream_id, svc->worker_consumer_id,
-                                  (const uint8_t *)worker_filter,
-                                  (uint16_t)strlen(worker_filter),
-                                  arb__svc_on_call, svc);
-    if (rc != ARBITRO_OK) { free(svc); return rc; }
-    rc = arbitro_subscribe_filter(c, svc->stream_id, svc->reply_consumer_id,
-                                  (const uint8_t *)reply_filter,
-                                  (uint16_t)strlen(reply_filter),
-                                  arb__svc_on_reply, svc);
-    if (rc != ARBITRO_OK) {
-        arbitro_unsubscribe(c, svc->worker_consumer_id);
-        free(svc);
-        return rc;
-    }
-
-    *out_svc = svc;
-    return ARBITRO_OK;
+static arb_handler_t *arb__handler_named(arbitro_service_t *svc, const char *method) {
+    int i;
+    for (i = 0; i < ARB_MAX_HANDLERS; i++)
+        if (svc->handlers[i].handler && strcmp(svc->handlers[i].method, method) == 0)
+            return &svc->handlers[i];
+    return NULL;
 }
 
 int arbitro_service_handle(arbitro_service_t *svc, const char *method,
                            arbitro_svc_handler handler, void *userdata) {
+    arb_handler_t *h;
+    size_t len;
     int i;
-    if (!svc || !method || !handler) return ARBITRO_ERR_ARG;
-    for (i = 0; i < ARB_MAX_HANDLERS; i++) {
-        if (!svc->handlers[i].active) {
-            snprintf(svc->handlers[i].method, sizeof(svc->handlers[i].method),
-                     "%s", method);
-            svc->handlers[i].handler = handler;
-            svc->handlers[i].userdata = userdata;
-            svc->handlers[i].active = 1;
-            return ARBITRO_OK;
-        }
+    if (!svc || !method || !method[0] || !handler) return ARBITRO_ERR_ARG;
+    len = strlen(method);
+    if (len >= sizeof(h->method)) return ARBITRO_ERR_ARG;
+    h = arb__handler_named(svc, method);
+    for (i = 0; i < ARB_MAX_HANDLERS && !h; i++)
+        if (!svc->handlers[i].handler) h = &svc->handlers[i];
+    if (!h) return ARBITRO_ERR_NOMEM;
+    memcpy(h->method, method, len + 1);
+    h->method_len = len;
+    h->handler = handler;
+    h->userdata = userdata;
+    return ARBITRO_OK;
+}
+
+int arbitro_service_unhandle(arbitro_service_t *svc, const char *method) {
+    arb_handler_t *h;
+    if (!svc || !method) return ARBITRO_ERR_ARG;
+    h = arb__handler_named(svc, method);
+    if (!h) return ARBITRO_ERR_NOTFOUND;
+    h->handler = NULL;
+    return ARBITRO_OK;
+}
+
+static void arb__svc_end(arbitro_service_t *svc) {
+    arbitro_client_t *c = svc->client;
+    uint64_t outer = arb__steps_begin(c, UINT64_MAX);
+    int i;
+    for (i = 0; i < ARB_MAX_SUBS; i++) {
+        arb_sub_t *s = &c->subs[i];
+        uint8_t body[96];
+        if (!s->active || s->ud != svc || (s->cb != arb__svc_on_call && s->cb != arb__svc_on_reply))
+            continue;
+        s->active = 0;
+        /* Without a connection there is nothing to end: it is not opened again. */
+        if (c->connected)
+            (void)arb__request(c, ARB_ACT_UNSUBSCRIBE, body,
+                               arb__one_sub_body(body, sizeof(body), s->consumer_id, s->sub_id),
+                               NULL);
     }
-    return ARBITRO_ERR_NOMEM;
+    arb__steps_end(c, outer);
+    free(svc);
 }
 
 void arbitro_service_destroy(arbitro_service_t *svc) {
-    if (!svc) return;
-    arbitro_unsubscribe(svc->client, svc->worker_consumer_id);
-    arbitro_unsubscribe(svc->client, svc->reply_consumer_id);
-    free(svc);
+    int i;
+    if (!svc || svc->ended) return;
+    svc->ended = 1;
+    for (i = 0; i < ARB_MAX_WAITERS; i++) {
+        arb_waiter_t *w = &svc->client->waiters[i];
+        if (!w->in_use || w->done || w->svc != svc) continue;
+        w->err = ARBITRO_ERR_CLOSED;
+        w->done = 1;
+    }
+    if (!svc->in_handler) arb__svc_end(svc);
 }
 
 const char *arbitro_service_name(const arbitro_service_t *svc) {
@@ -3432,27 +3552,27 @@ int arbitro_service_request(arbitro_service_t *svc,
                             const uint8_t *payload, uint32_t len,
                             uint32_t timeout_ms,
                             uint8_t *out, uint32_t cap, uint32_t *out_len) {
-    if (!svc || !target_service || !method) return ARBITRO_ERR_ARG;
-    return arb__do_request(svc, target_service, method, NULL, 0, payload, len,
-                           timeout_ms, out, cap, out_len);
+    uint64_t until = arb__now_ms() + timeout_ms;
+    arb_call_t call;
+    if (!svc || !target_service || !method || (len > 0 && !payload)) return ARBITRO_ERR_ARG;
+    memset(&call, 0, sizeof(call));
+    call.payload = payload;
+    call.payload_len = len;
+    return arb__do_request(svc, target_service, method, &call, until, out, cap, out_len);
 }
 
 int arbitro_service_send(arbitro_service_t *svc,
                          const char *target, const char *method,
                          const uint8_t *payload, uint32_t len) {
-    char subject[256], stream_name[128];
-    uint32_t stream_id;
-    int n, rc;
-
+    arbitro_client_t *c;
+    arb_call_t call;
+    int rc;
     if (!svc || !target || !method) return ARBITRO_ERR_ARG;
-    n = snprintf(subject, sizeof(subject), "_svc.%s.m.%s", target, method);
-    if (n < 0 || (size_t)n >= sizeof(subject)) return ARBITRO_ERR_ARG;
-    if (snprintf(stream_name, sizeof(stream_name), "_svc-%s", target) >= (int)sizeof(stream_name))
-        return ARBITRO_ERR_ARG;
-    rc = arbitro_resolve_stream_id(svc->client, stream_name, &stream_id);
+    c = svc->client;
+    rc = arb__call_to(c, target, method, &call);
     if (rc != ARBITRO_OK) return rc;
-    return arbitro_publish(svc->client, stream_id, (const uint8_t *)subject,
-                           (uint16_t)n, payload, len);
+    return arbitro_publish(c, call.stream_id, (const uint8_t *)call.subject, call.subject_len,
+                           payload, len);
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════ */
