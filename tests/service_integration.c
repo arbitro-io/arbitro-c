@@ -32,7 +32,6 @@ typedef struct {
     arbitro_client_t  *client;
     arbitro_service_t *svc;
     pthread_t          th;
-    volatile int       quit;
     int                tag;
     /* Written only by this instance's own thread and read after join, so a
        double delivery cannot be swallowed by a lost update. */
@@ -41,11 +40,7 @@ typedef struct {
 } instance_t;
 
 static void *instance_pump(void *arg) {
-    instance_t *in = (instance_t *)arg;
-    while (!in->quit) {
-        int rc = arbitro_client_poll(in->client, 50);
-        if (rc != ARBITRO_OK && rc != ARBITRO_ERR_TIMEOUT) break;
-    }
+    arbitro_client_run(((instance_t *)arg)->client);
     return NULL;
 }
 
@@ -82,7 +77,7 @@ static int instance_start(instance_t *in, const char *svc_name, int tag) {
 
 static void instance_stop(instance_t *in) {
     if (!in->client) return;
-    in->quit = 1;
+    arbitro_client_stop(in->client);
     pthread_join(in->th, NULL);
     if (in->svc) arbitro_service_destroy(in->svc);
     arbitro_client_close(in->client);

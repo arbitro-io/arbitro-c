@@ -583,12 +583,12 @@ static void test_service_multiple_handlers(void) {
 }
 
 /* Test 24: fire-and-forget arrives */
-static volatile int notify_hits = 0;
+static int notify_hits = 0;
 /* Fire-and-forget: no reply body, so the framework acks and sends nothing. */
 static int on_notify(const arbitro_request_t *req, uint8_t *out, uint32_t cap,
                      uint32_t *out_len, void *ud) {
     (void)req; (void)out; (void)cap; (void)ud;
-    notify_hits++;
+    __atomic_add_fetch(&notify_hits, 1, __ATOMIC_RELEASE);
     *out_len = 0;
     return ARBITRO_OK;
 }
@@ -605,7 +605,8 @@ static void test_service_send_fire_forget(void) {
     arbitro_service_create(c, sname, 100, &sender);
     arbitro_service_send(sender, h.name, "n", (const uint8_t*)"hi", 2);
     uint64_t t0 = nowms();
-    while (notify_hits == 0 && nowms() - t0 < 2000) arbitro_client_poll(c, 10);
+    while (__atomic_load_n(&notify_hits, __ATOMIC_ACQUIRE) == 0 && nowms() - t0 < 2000)
+        arbitro_client_poll(c, 10);
     arbitro_service_destroy(sender);
     arbitro_client_close(c);
     host_stop(&h);
