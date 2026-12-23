@@ -1,7 +1,4 @@
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include "arbitro/arbitro.h"
+#include "../tests/integration/test_addr.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -56,14 +53,12 @@ int main(int argc, char **argv) {
         if (strcmp(argv[i], "--payload") == 0) payload_size = atoi(argv[++i]);
     }
 
-    if (msgs > 1000) msgs = 1000;
-
     payload = (uint8_t *)malloc((size_t)payload_size);
     latencies = (double *)calloc((size_t)msgs, sizeof(double));
     if (!payload || !latencies) { fprintf(stderr, "malloc\n"); return 1; }
     memset(payload, 'B', (size_t)payload_size);
 
-    rc = arbitro_client_connect("127.0.0.1", ARBITRO_DEFAULT_PORT, NULL, &c);
+    rc = arbitro_client_connect(arb_test_addr(), arb_test_port(), NULL, &c);
     if (rc != ARBITRO_OK) {
         fprintf(stderr, "connect: %s\n", arbitro_err_str(rc));
         return 1;

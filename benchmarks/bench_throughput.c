@@ -1,7 +1,4 @@
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include "arbitro/arbitro.h"
+#include "../tests/integration/test_addr.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -32,14 +29,17 @@ static void bench_single_publish(arbitro_client_t *c, uint32_t stream_id,
     start = now_ms();
     for (i = 0; i < msgs; i++) {
         rc = arbitro_publish(c, stream_id,
-                             (const uint8_t *)"bench.throughput.single", 22,
+                             (const uint8_t *)"bench.throughput.single", 23,
                              payload, (uint32_t)payload_size);
         if (rc != ARBITRO_OK) {
             fprintf(stderr, "publish failed at %d: %s\n", i, arbitro_err_str(rc));
             break;
         }
     }
-    arbitro_client_flush(c);
+    /* Its reply comes after the broker has taken all that was sent before it. */
+    rc = arbitro_publish_sync(c, stream_id, (const uint8_t *)"bench.throughput.single", 23,
+                              payload, (uint32_t)payload_size, NULL);
+    if (rc != ARBITRO_OK) fprintf(stderr, "the last publish: %s\n", arbitro_err_str(rc));
     elapsed = now_ms() - start;
     rate = (double)i / (elapsed / 1000.0);
     mbps = rate * (double)payload_size / (1024.0 * 1024.0);
@@ -60,7 +60,7 @@ static void bench_sync_publish(arbitro_client_t *c, uint32_t stream_id,
     start = now_ms();
     for (i = 0; i < msgs; i++) {
         rc = arbitro_publish_sync(c, stream_id,
-                                  (const uint8_t *)"bench.throughput.sync", 20,
+                                  (const uint8_t *)"bench.throughput.sync", 21,
                                   payload, (uint32_t)payload_size, &seq);
         if (rc != ARBITRO_OK) {
             fprintf(stderr, "publish_sync failed at %d: %s\n", i, arbitro_err_str(rc));
@@ -90,7 +90,7 @@ static void bench_batch_publish(arbitro_client_t *c, uint32_t stream_id,
 
     for (i = 0; i < batch_size; i++) {
         entries[i].subject = (const uint8_t *)"bench.throughput.batch";
-        entries[i].subject_len = 21;
+        entries[i].subject_len = 22;
         entries[i].payload = payload;
         entries[i].payload_len = (uint32_t)payload_size;
     }
@@ -134,14 +134,12 @@ int main(int argc, char **argv) {
         if (strcmp(argv[i], "--batch") == 0) batch_size = atoi(argv[++i]);
         if (strcmp(argv[i], "--payload") == 0) payload_size = atoi(argv[++i]);
     }
-    if (msgs > 1000) msgs = 1000;
-    if (batch_size > 256) batch_size = 256;
 
     payload = (uint8_t *)malloc((size_t)payload_size);
     if (!payload) { fprintf(stderr, "malloc\n"); return 1; }
     memset(payload, 'T', (size_t)payload_size);
 
-    rc = arbitro_client_connect("127.0.0.1", ARBITRO_DEFAULT_PORT, NULL, &c);
+    rc = arbitro_client_connect(arb_test_addr(), arb_test_port(), NULL, &c);
     if (rc != ARBITRO_OK) {
         fprintf(stderr, "connect: %s\n", arbitro_err_str(rc));
         return 1;

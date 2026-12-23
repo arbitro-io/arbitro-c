@@ -1,7 +1,4 @@
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include "arbitro/arbitro.h"
+#include "../tests/integration/test_addr.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -71,7 +68,7 @@ static arbitro_client_t *chaos_connect(void) {
     opts.reconnect_delay_ms = 200;
 
     for (attempt = 0; attempt < 10; attempt++) {
-        rc = arbitro_client_connect("127.0.0.1", ARBITRO_DEFAULT_PORT, &opts, &c);
+        rc = arbitro_client_connect(arb_test_addr(), arb_test_port(), &opts, &c);
         if (rc == ARBITRO_OK) return c;
         sleep_ms(500);
         reconnects++;
@@ -92,7 +89,7 @@ int main(void) {
     memset(payload, 'C', sizeof(payload));
 
     printf("bench_chaos: correctness under reconnect\n");
-    printf("  Requires broker on 127.0.0.1:%d\n", ARBITRO_DEFAULT_PORT);
+    printf("  Requires broker on %s:%d\n", arb_test_addr(), arb_test_port());
     printf("  Run duration: %d seconds\n", RUN_SECS);
     printf("  Rate: 1 msg / %d ms (~%d msg/s)\n", RATE_MS, 1000 / RATE_MS);
     printf("  Kill/restart the broker during the run to inject chaos.\n\n");

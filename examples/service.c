@@ -47,7 +47,7 @@ int main(void) {
         return 1;
     }
 
-    printf("calc service running. Send requests to _svc.calc.add\n");
+    printf("calc service running. Ask it with arbitro_request(c, \"calc\", \"add\", ...)\n");
     printf("Payload: two int32_t values (8 bytes). Reply: one int32_t (4 bytes).\n");
 
     arbitro_client_run(c);

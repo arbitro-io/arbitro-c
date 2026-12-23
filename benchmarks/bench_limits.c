@@ -2,10 +2,7 @@
 #define _POSIX_C_SOURCE 200112L
 #endif
 
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include "arbitro/arbitro.h"
+#include "../tests/integration/test_addr.h"
 
 /* Sub-millisecond, because the samples this bench takes are sub-millisecond.
  * Truncating to whole milliseconds quantised every latency to 0 or 1, which
@@ -448,7 +445,7 @@ int main(void) {
         arbitro_opts_t opts;
         arbitro_opts_init(&opts);
         opts.frame_buf_size = 1 * 1024 * 1024;
-        rc = arbitro_client_connect("127.0.0.1", ARBITRO_DEFAULT_PORT, &opts, &c);
+        rc = arbitro_client_connect(arb_test_addr(), arb_test_port(), &opts, &c);
     }
     if (rc != ARBITRO_OK) {
         fprintf(stderr, "connect: %s\n", arbitro_err_str(rc));
