@@ -246,61 +246,6 @@ ARB_TEST(test_json_overflow) {
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════ */
-/* RepBatch body parse tests                                                  */
-/* ═══════════════════════════════════════════════════════════════════════════ */
-
-ARB_TEST(test_repbatch_entry_walk) {
-    uint8_t body[128];
-    uint32_t off = 0;
-    int dispatch_count = 0;
-
-    arb__put_u16(body + 0, 2);  /* count */
-    arb__put_u16(body + 2, 0);  /* pad */
-    off = 4;
-
-    /* entry 1: consumer_id=1, seq=10, subject="a", reply="", data="X" */
-    arb__put_u32(body + off + 0, 1);
-    arb__put_u64(body + off + 4, 10);
-    arb__put_u16(body + off + 12, 1);   /* subject_len */
-    arb__put_u16(body + off + 14, 0);   /* reply_len */
-    arb__put_u32(body + off + 16, 1);   /* data_len */
-    arb__put_u32(body + off + 20, 0x1111); /* sub_id */
-    body[off + 24] = 'a';               /* subject */
-    body[off + 25] = 'X';               /* data */
-    off += 26;
-
-    /* entry 2: consumer_id=2, seq=20, subject="bb", reply="r", data="YY" */
-    arb__put_u32(body + off + 0, 2);
-    arb__put_u64(body + off + 4, 20);
-    arb__put_u16(body + off + 12, 2);
-    arb__put_u16(body + off + 14, 1);
-    arb__put_u32(body + off + 16, 2);
-    arb__put_u32(body + off + 20, 0x2222);
-    body[off + 24] = 'b'; body[off + 25] = 'b'; /* subject */
-    body[off + 26] = 'r';                        /* reply */
-    body[off + 27] = 'Y'; body[off + 28] = 'Y'; /* data */
-    off += 29;
-
-    /* Parse check: just verify it doesn't return error */
-    /* We can't call arb__dispatch_batch_body without a client with subs, but
-       we can verify the count parsing */
-    ARB_ASSERT_EQ(arb__get_u16(body), 2u);
-    ARB_ASSERT(off <= sizeof(body));
-    ARB_PASS();
-    (void)dispatch_count;
-}
-
-ARB_TEST(test_repbatch_truncated) {
-    uint8_t body[8];
-    arb__put_u16(body + 0, 1);  /* count=1 */
-    arb__put_u16(body + 2, 0);
-    /* body only 4 bytes but claims 1 entry — should fail bounds check */
-    /* We verify the bounds-check logic: off + 24 > body_len */
-    ARB_ASSERT(4 + 24 > 8);
-    ARB_PASS();
-}
-
-/* ═══════════════════════════════════════════════════════════════════════════ */
 /* Error string test                                                          */
 /* ═══════════════════════════════════════════════════════════════════════════ */
 
@@ -778,6 +723,60 @@ ARB_TEST(test_batch_accepts_well_formed_entry) {
 
     ARB_ASSERT_EQ(arb__dispatch_batch_body(c, body, 4 + 24 + 12), ARBITRO_OK);
     ARB_ASSERT_EQ(called, 1);
+
+    arb__test_free_client(c);
+    ARB_PASS();
+}
+
+typedef struct {
+    int count;
+    char text[2][32];
+} arb__seen_t;
+
+static void arb__test_note(arbitro_msg_t *m, void *ud) {
+    arb__seen_t *seen = (arb__seen_t *)ud;
+    if (seen->count < 2)
+        snprintf(seen->text[seen->count], sizeof(seen->text[0]), "%.*s|%.*s|%.*s",
+                 (int)m->subject_len, (const char *)m->subject,
+                 (int)m->reply_len, (const char *)m->reply_to,
+                 (int)m->data_len, (const char *)m->data);
+    seen->count++;
+}
+
+ARB_TEST(test_batch_hands_over_each_entry) {
+    uint8_t body[4 + 26 + 29] = {0};
+    arb__seen_t seen = {0};
+    arbitro_client_t *c = arb__test_make_client();
+    if (!c) { ARB_ASSERT(0); }
+    arb__test_add_sub(c, 7, arb__test_note, &seen);
+
+    arb__put_u16(body, 2);
+    arb__batch_entry(body + 4, 7, 1, 0, 2);
+    memcpy(body + 28, "aX", 2);
+    arb__batch_entry(body + 30, 7, 2, 1, 5);
+    memcpy(body + 54, "bbrYY", 5);
+
+    ARB_ASSERT_EQ(arb__dispatch_batch_body(c, body, sizeof(body)), ARBITRO_OK);
+    ARB_ASSERT_EQ(seen.count, 2);
+    ARB_ASSERT(strcmp(seen.text[0], "a||X") == 0);
+    ARB_ASSERT(strcmp(seen.text[1], "bb|r|YY") == 0);
+
+    arb__test_free_client(c);
+    ARB_PASS();
+}
+
+ARB_TEST(test_batch_that_ends_too_early) {
+    uint8_t body[4 + 24] = {0};
+    int called = 0;
+    uint32_t len;
+    arbitro_client_t *c = arb__test_make_client();
+    if (!c) { ARB_ASSERT(0); }
+    arb__test_add_sub(c, 0, arb__test_never_called, &called);
+
+    arb__put_u16(body, 1);
+    for (len = 0; len < sizeof(body); len++)
+        ARB_ASSERT_EQ(arb__dispatch_batch_body(c, body, len), ARBITRO_ERR_PROTOCOL);
+    ARB_ASSERT_EQ(called, 0);
 
     arb__test_free_client(c);
     ARB_PASS();
