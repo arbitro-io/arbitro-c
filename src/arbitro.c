@@ -728,11 +728,13 @@ static arb_pending_t *arb__pending_alloc(arbitro_client_t *c) {
 }
 
 static arb_pending_t *arb__pending_find(arbitro_client_t *c, uint64_t seq) {
+    /* Every publish is answered, and nearly none is waited for: not all slots each time. */
+    uint32_t left = c->pending_count;
     int i;
-    if (c->pending_count == 0) return NULL;
-    for (i = 0; i < ARB_MAX_PENDING; i++) {
-        if (c->pending[i].in_use && c->pending[i].seq == seq)
-            return &c->pending[i];
+    for (i = 0; left > 0 && i < ARB_MAX_PENDING; i++) {
+        if (!c->pending[i].in_use) continue;
+        if (c->pending[i].seq == seq) return &c->pending[i];
+        left--;
     }
     return NULL;
 }
