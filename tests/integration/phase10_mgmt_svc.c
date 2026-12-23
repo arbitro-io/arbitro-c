@@ -12,11 +12,10 @@
 #include "arbitro/arbitro.h"
 #include "test_addr.h"
 
-static int total = 0, pass = 0, fail = 0, skipped = 0;
+static int total = 0, pass = 0, fail = 0;
 
 #define T(name) do { total++; printf("[%d] %s ... ", total, name); fflush(stdout); } while(0)
 #define OK()   do { pass++; printf("PASS\n"); } while(0)
-#define SKIP(reason) do { skipped++; printf("SKIP (%s)\n", reason); } while(0)
 #define FAIL(fmt, ...) do { fail++; printf("FAIL — " fmt "\n", ##__VA_ARGS__); } while(0)
 
 static uint64_t nowms(void) {
@@ -134,10 +133,10 @@ static void test_delete_stream_removes_messages(void) {
     arbitro_consumer_create(c, n, &ccfg, &cid);
     g_hits = 0;
     arbitro_subscribe(c, sid2, cid, count_and_ack, NULL);
-    uint64_t t0 = nowms();
-    while (nowms() - t0 < 500) arbitro_client_poll(c, 100);
-    if (g_hits == 0) OK();
-    else FAIL("delivered=%d after delete+recreate", g_hits);
+    pub(c, sid2, n, "a", "x", 1, NULL);
+    arb_expect(c, &g_hits, 1);
+    if (g_hits == 1) OK();
+    else FAIL("delivered=%d after delete+recreate, want only the new one", g_hits);
     arbitro_client_close(c);
 }
 
@@ -365,8 +364,9 @@ static void test_consumer_list_per_stream(void) {
     arbitro_consumer_info_t buf[32] = {0};
     size_t got = 0;
     int rc = arbitro_consumer_list(c, n, buf, 32, &got);
-    if (rc == 0 && got >= 5) OK();
-    else FAIL("rc=%d got=%zu (want >=5)", rc, got);
+    if (rc == 0 && got == 5 && buf[4].consumer_id == cid) OK();
+    else FAIL("rc=%d got=%zu (want 5), the last one %u and not %u", rc, got,
+              buf[4].consumer_id, cid);
     arbitro_client_close(c);
 }
 
@@ -397,8 +397,7 @@ static void test_pause_resume_consumer(void) {
     }
     g_hits = 0;
     arbitro_subscribe(c, sid, cid, count_and_ack, NULL);
-    uint64_t t0 = nowms();
-    while (nowms() - t0 < 1200) arbitro_client_poll(c, 100);
+    arb_expect(c, &g_hits, 0);
     if (g_hits != 0) {
         FAIL("paused consumer delivered %d", g_hits);
         arbitro_client_close(c);
@@ -411,9 +410,8 @@ static void test_pause_resume_consumer(void) {
         arbitro_client_close(c);
         return;
     }
-    t0 = nowms();
-    while (g_hits < 5 && nowms() - t0 < 4000) arbitro_client_poll(c, 100);
-    if (g_hits >= 5) OK();
+    arb_expect(c, &g_hits, 5);
+    if (g_hits == 5) OK();
     else FAIL("after resume delivered %d of 5", g_hits);
     arbitro_client_close(c);
 }
@@ -464,12 +462,38 @@ static void test_consumer_stats_pending(void) {
 /* Phase 10.6 — Service / RPC (11 tests)                                  */
 /* ─────────────────────────────────────────────────────────────────────── */
 
+/* A service with a connection and a thread of its own. */
+typedef struct {
+    arbitro_client_t  *c;
+    arbitro_service_t *svc;
+    pthread_t          th;
+    char               name[64];
+} host_t;
+
+static void *host_run(void *c) {
+    arbitro_client_run(c);
+    return NULL;
+}
+
+static int host_start(host_t *h, const char *tag, const char *const *methods,
+                      const arbitro_svc_handler *handlers, int n) {
+    mk_name(h->name, sizeof(h->name), tag);
+    int rc = arbitro_client_connect(arb_test_addr(), arb_test_port(), NULL, &h->c);
+    if (rc != 0) return rc;
+    rc = arbitro_service_create(h->c, h->name, 100, &h->svc);
+    for (int i = 0; rc == 0 && i < n; i++)
+        rc = arbitro_service_handle(h->svc, methods[i], handlers[i], NULL);
+    return rc ? rc : pthread_create(&h->th, NULL, host_run, h->c);
+}
+
+static void host_stop(host_t *h) {
+    arbitro_client_stop(h->c);
+    pthread_join(h->th, NULL);
+    arbitro_service_destroy(h->svc);
+    arbitro_client_close(h->c);
+}
+
 /* Test 19: basic request/reply */
-/* Handlers fill out_buf and return; the framework replies and acks exactly
-   once. These were written against the pre-auto-ack signature and called
-   arbitro_msg_reply on what the framework actually passes — an
-   arbitro_request_t read at arbitro_msg_t offsets, which is how a garbage
-   reply_to reached arb__replyto_decode and segfaulted. */
 static int on_echo(const arbitro_request_t *req, uint8_t *out, uint32_t cap,
                    uint32_t *out_len, void *ud) {
     (void)req; (void)ud;
@@ -478,37 +502,19 @@ static int on_echo(const arbitro_request_t *req, uint8_t *out, uint32_t cap,
     *out_len = 2;
     return ARBITRO_OK;
 }
-static volatile int echo_svc_ready = 0;
-static char echo_svc_name[64];
-static void *echo_svc_thread(void *arg) {
-    (void)arg;
-    arbitro_client_t *sc; arbitro_service_t *svc;
-    if (arbitro_client_connect(arb_test_addr(), arb_test_port(), NULL, &sc) != 0) return NULL;
-    if (arbitro_service_create(sc, echo_svc_name, 100, &svc) != 0) {
-        arbitro_client_close(sc); return NULL;
-    }
-    arbitro_service_handle(svc, "e", on_echo, NULL);
-    echo_svc_ready = 1;
-    arbitro_client_run(sc);
-    arbitro_service_destroy(svc);
-    arbitro_client_close(sc);
-    return NULL;
-}
 static void test_request_reply_basic(void) {
-    pthread_t th;
+    static const char *const methods[] = { "e" };
+    static const arbitro_svc_handler handlers[] = { on_echo };
+    host_t h;
     T("10.6.1 request_reply_basic");
-    snprintf(echo_svc_name, sizeof(echo_svc_name), "echo_%llu", (unsigned long long)nowms());
-    echo_svc_ready = 0;
-    pthread_create(&th, NULL, echo_svc_thread, NULL);
-    uint64_t t0 = nowms();
-    while (!echo_svc_ready && nowms() - t0 < 2000) usleep(50000);
-    if (!echo_svc_ready) { FAIL("service didn't start"); return; }
+    if (host_start(&h, "echo", methods, handlers, 1)) { FAIL("service didn't start"); return; }
     arbitro_client_t *c = connect_big();
     uint8_t out[16]; uint32_t olen = 0;
-    int rc = arbitro_request(c, echo_svc_name, "e", (const uint8_t*)"hi",2,3000,out,sizeof(out),&olen);
+    int rc = arbitro_request(c, h.name, "e", (const uint8_t*)"hi",2,3000,out,sizeof(out),&olen);
     if (rc == 0 && olen == 2 && memcmp(out,"ok",2) == 0) OK();
     else FAIL("rc=%d olen=%u out=%.*s", rc, olen, (int)olen, out);
     arbitro_client_close(c);
+    host_stop(&h);
 }
 
 /* Test 20: timeout no responder */
@@ -559,85 +565,25 @@ static int on_mul(const arbitro_request_t *req, uint8_t *out, uint32_t cap,
                   uint32_t *out_len, void *ud) {
     (void)req; (void)ud; return arb__reply_byte(out, cap, out_len, 'M');
 }
-static volatile int calc_ready = 0;
-static char calc_svc_name[64];
-static void *calc_svc_thread(void *arg) {
-    (void)arg;
-    arbitro_client_t *sc; arbitro_service_t *svc;
-    if (arbitro_client_connect(arb_test_addr(), arb_test_port(), NULL, &sc) != 0) return NULL;
-    if (arbitro_service_create(sc, calc_svc_name, 100, &svc) != 0) { arbitro_client_close(sc); return NULL; }
-    arbitro_service_handle(svc, "add", on_add, NULL);
-    arbitro_service_handle(svc, "sub", on_sub, NULL);
-    arbitro_service_handle(svc, "mul", on_mul, NULL);
-    calc_ready = 1;
-    arbitro_client_run(sc);
-    arbitro_service_destroy(svc);
-    arbitro_client_close(sc);
-    return NULL;
-}
 static void test_service_multiple_handlers(void) {
-    pthread_t th;
+    static const char *const methods[] = { "add", "sub", "mul" };
+    static const arbitro_svc_handler handlers[] = { on_add, on_sub, on_mul };
+    host_t h;
     T("10.6.4 service_multiple_handlers routed");
-    snprintf(calc_svc_name, sizeof(calc_svc_name), "calc_%llu", (unsigned long long)nowms());
-    calc_ready = 0;
-    pthread_create(&th, NULL, calc_svc_thread, NULL);
-    uint64_t t0 = nowms();
-    while (!calc_ready && nowms() - t0 < 2000) usleep(50000);
-    if (!calc_ready) { FAIL("svc didn't start"); return; }
+    if (host_start(&h, "calc", methods, handlers, 3)) { FAIL("svc didn't start"); return; }
     arbitro_client_t *c = connect_big();
     uint8_t o1[4]={0}, o2[4]={0}, o3[4]={0}; uint32_t l1=0,l2=0,l3=0;
-    int r1 = arbitro_request(c, calc_svc_name, "add", (const uint8_t*)"1",1,3000,o1,sizeof(o1),&l1);
-    int r2 = arbitro_request(c, calc_svc_name, "sub", (const uint8_t*)"2",1,3000,o2,sizeof(o2),&l2);
-    int r3 = arbitro_request(c, calc_svc_name, "mul", (const uint8_t*)"3",1,3000,o3,sizeof(o3),&l3);
+    int r1 = arbitro_request(c, h.name, "add", (const uint8_t*)"1",1,3000,o1,sizeof(o1),&l1);
+    int r2 = arbitro_request(c, h.name, "sub", (const uint8_t*)"2",1,3000,o2,sizeof(o2),&l2);
+    int r3 = arbitro_request(c, h.name, "mul", (const uint8_t*)"3",1,3000,o3,sizeof(o3),&l3);
     if (r1==0 && r2==0 && r3==0 && o1[0]=='A' && o2[0]=='S' && o3[0]=='M') OK();
     else FAIL("r=(%d,%d,%d) out=(%c,%c,%c)", r1,r2,r3, o1[0]?o1[0]:'?', o2[0]?o2[0]:'?', o3[0]?o3[0]:'?');
     arbitro_client_close(c);
-}
-
-/* Test 23: two clients — one hosts, other requests */
-static volatile int host2_ready = 0;
-static char host2_name[64];
-static int on_ping(const arbitro_request_t *req, uint8_t *out, uint32_t cap,
-                   uint32_t *out_len, void *ud) {
-    (void)req; (void)ud;
-    if (cap < 4) return ARBITRO_ERR_TOOLARGE;
-    memcpy(out, "pong", 4);
-    *out_len = 4;
-    return ARBITRO_OK;
-}
-static void *host2_thread(void *arg) {
-    (void)arg;
-    arbitro_client_t *sc; arbitro_service_t *svc;
-    if (arbitro_client_connect(arb_test_addr(), arb_test_port(), NULL, &sc) != 0) return NULL;
-    if (arbitro_service_create(sc, host2_name, 100, &svc) != 0) { arbitro_client_close(sc); return NULL; }
-    arbitro_service_handle(svc, "p", on_ping, NULL);
-    host2_ready = 1;
-    arbitro_client_run(sc);
-    arbitro_service_destroy(svc);
-    arbitro_client_close(sc);
-    return NULL;
-}
-static void test_service_two_clients(void) {
-    pthread_t th;
-    T("10.6.5 service_two_clients A hosts B requests");
-    snprintf(host2_name, sizeof(host2_name), "host2_%llu", (unsigned long long)nowms());
-    host2_ready = 0;
-    pthread_create(&th, NULL, host2_thread, NULL);
-    uint64_t t0 = nowms();
-    while (!host2_ready && nowms() - t0 < 2000) usleep(50000);
-    if (!host2_ready) { FAIL("host not ready"); return; }
-    arbitro_client_t *b = connect_big();
-    uint8_t out[16]; uint32_t olen=0;
-    int rc = arbitro_request(b, host2_name, "p", (const uint8_t*)"x",1,3000,out,sizeof(out),&olen);
-    if (rc == 0 && olen == 4 && memcmp(out,"pong",4) == 0) OK();
-    else FAIL("rc=%d olen=%u", rc, olen);
-    arbitro_client_close(b);
+    host_stop(&h);
 }
 
 /* Test 24: fire-and-forget arrives */
 static volatile int notify_hits = 0;
-static volatile int notify_ready = 0;
-static char notify_name[64];
 /* Fire-and-forget: no reply body, so the framework acks and sends nothing. */
 static int on_notify(const arbitro_request_t *req, uint8_t *out, uint32_t cap,
                      uint32_t *out_len, void *ud) {
@@ -646,38 +592,25 @@ static int on_notify(const arbitro_request_t *req, uint8_t *out, uint32_t cap,
     *out_len = 0;
     return ARBITRO_OK;
 }
-static void *notify_thread(void *arg) {
-    (void)arg;
-    arbitro_client_t *sc; arbitro_service_t *svc;
-    if (arbitro_client_connect(arb_test_addr(), arb_test_port(), NULL, &sc) != 0) return NULL;
-    if (arbitro_service_create(sc, notify_name, 100, &svc) != 0) { arbitro_client_close(sc); return NULL; }
-    arbitro_service_handle(svc, "n", on_notify, NULL);
-    notify_ready = 1;
-    arbitro_client_run(sc);
-    arbitro_service_destroy(svc);
-    arbitro_client_close(sc);
-    return NULL;
-}
 static void test_service_send_fire_forget(void) {
-    pthread_t th;
+    static const char *const methods[] = { "n" };
+    static const arbitro_svc_handler handlers[] = { on_notify };
+    host_t h;
     T("10.6.6 service_send fire-and-forget arrives");
-    snprintf(notify_name, sizeof(notify_name), "notif_%llu", (unsigned long long)nowms());
-    notify_hits = 0; notify_ready = 0;
-    pthread_create(&th, NULL, notify_thread, NULL);
-    uint64_t t0 = nowms();
-    while (!notify_ready && nowms() - t0 < 2000) usleep(50000);
-    if (!notify_ready) { FAIL("svc not ready"); return; }
+    notify_hits = 0;
+    if (host_start(&h, "notif", methods, handlers, 1)) { FAIL("svc not ready"); return; }
     arbitro_client_t *c = connect_big();
     arbitro_service_t *sender;
-    char sname[64]; snprintf(sname, sizeof(sname), "sender_%llu", (unsigned long long)nowms());
+    char sname[64]; mk_name(sname, sizeof(sname), "sender");
     arbitro_service_create(c, sname, 100, &sender);
-    arbitro_service_send(sender, notify_name, "n", (const uint8_t*)"hi", 2);
-    t0 = nowms();
-    while (notify_hits == 0 && nowms() - t0 < 2000) arbitro_client_poll(c, 100);
-    if (notify_hits >= 1) OK();
-    else FAIL("hits=%d", notify_hits);
+    arbitro_service_send(sender, h.name, "n", (const uint8_t*)"hi", 2);
+    uint64_t t0 = nowms();
+    while (notify_hits == 0 && nowms() - t0 < 2000) arbitro_client_poll(c, 10);
     arbitro_service_destroy(sender);
     arbitro_client_close(c);
+    host_stop(&h);
+    if (notify_hits == 1) OK();
+    else FAIL("hits=%d", notify_hits);
 }
 
 /* Test 25: send does not accumulate waiters */
@@ -699,9 +632,6 @@ static void test_service_send_no_reply(void) {
 }
 
 /* Test 26: two clients concurrent requests */
-static volatile int con_a_hits = 0, con_b_hits = 0;
-static volatile int con_ready_a = 0, con_ready_b = 0;
-static char con_svc_a[64], con_svc_b[64];
 static int arb__reply_2(uint8_t *out, uint32_t cap, uint32_t *out_len, const char *s2) {
     if (cap < 2) return ARBITRO_ERR_TOOLARGE;
     memcpy(out, s2, 2);
@@ -710,63 +640,35 @@ static int arb__reply_2(uint8_t *out, uint32_t cap, uint32_t *out_len, const cha
 }
 static int on_con_a(const arbitro_request_t *req, uint8_t *out, uint32_t cap,
                     uint32_t *out_len, void *ud) {
-    (void)req; (void)ud; con_a_hits++; return arb__reply_2(out, cap, out_len, "AA");
+    (void)req; (void)ud; return arb__reply_2(out, cap, out_len, "AA");
 }
 static int on_con_b(const arbitro_request_t *req, uint8_t *out, uint32_t cap,
                     uint32_t *out_len, void *ud) {
-    (void)req; (void)ud; con_b_hits++; return arb__reply_2(out, cap, out_len, "BB");
+    (void)req; (void)ud; return arb__reply_2(out, cap, out_len, "BB");
 }
-static void *con_host_a(void *arg) {
-    (void)arg;
-    arbitro_client_t *sc; arbitro_service_t *svc;
-    if (arbitro_client_connect(arb_test_addr(), arb_test_port(), NULL, &sc) != 0) return NULL;
-    if (arbitro_service_create(sc, con_svc_a, 200, &svc) != 0) { arbitro_client_close(sc); return NULL; }
-    arbitro_service_handle(svc, "op", on_con_a, NULL);
-    con_ready_a = 1;
-    arbitro_client_run(sc);
-    arbitro_service_destroy(svc);
-    arbitro_client_close(sc);
-    return NULL;
-}
-static void *con_host_b(void *arg) {
-    (void)arg;
-    arbitro_client_t *sc; arbitro_service_t *svc;
-    if (arbitro_client_connect(arb_test_addr(), arb_test_port(), NULL, &sc) != 0) return NULL;
-    if (arbitro_service_create(sc, con_svc_b, 200, &svc) != 0) { arbitro_client_close(sc); return NULL; }
-    arbitro_service_handle(svc, "op", on_con_b, NULL);
-    con_ready_b = 1;
-    arbitro_client_run(sc);
-    arbitro_service_destroy(svc);
-    arbitro_client_close(sc);
-    return NULL;
-}
-struct client_load { arbitro_client_t *c; const char *target; int n; int ok; int fails; };
+struct client_load { arbitro_client_t *c; const char *target; int n; char want; int ok; int fails; };
 static void *client_load_thread(void *arg) {
     struct client_load *cl = arg;
     uint8_t out[16]; uint32_t olen = 0;
     for (int i = 0; i < cl->n; i++) {
         int rc = arbitro_request(cl->c, cl->target, "op", (const uint8_t*)"x",1,5000,out,sizeof(out),&olen);
-        if (rc == 0 && olen == 2) cl->ok++;
+        if (rc == 0 && olen == 2 && out[0] == cl->want) cl->ok++;
         else cl->fails++;
     }
     return NULL;
 }
 static void test_two_clients_concurrent_requests(void) {
-    pthread_t th_a, th_b, th_c1, th_c2;
+    static const char *const methods[] = { "op" };
+    static const arbitro_svc_handler ha[] = { on_con_a }, hb[] = { on_con_b };
+    pthread_t th_c1, th_c2;
+    host_t a, b;
     T("10.6.8 two_clients_concurrent_requests 2x20");
-    snprintf(con_svc_a, sizeof(con_svc_a), "con_a_%llu", (unsigned long long)nowms());
-    snprintf(con_svc_b, sizeof(con_svc_b), "con_b_%llu", (unsigned long long)nowms());
-    con_a_hits = con_b_hits = 0;
-    con_ready_a = con_ready_b = 0;
-    pthread_create(&th_a, NULL, con_host_a, NULL);
-    pthread_create(&th_b, NULL, con_host_b, NULL);
-    uint64_t t0 = nowms();
-    while ((!con_ready_a || !con_ready_b) && nowms() - t0 < 3000) usleep(50000);
-    if (!con_ready_a || !con_ready_b) { FAIL("hosts not ready"); return; }
+    if (host_start(&a, "con_a", methods, ha, 1) ||
+        host_start(&b, "con_b", methods, hb, 1)) { FAIL("hosts not ready"); return; }
     arbitro_client_t *c1 = connect_big();
     arbitro_client_t *c2 = connect_big();
-    struct client_load l1 = { c1, con_svc_a, 20, 0, 0 };
-    struct client_load l2 = { c2, con_svc_b, 20, 0, 0 };
+    struct client_load l1 = { c1, a.name, 20, 'A', 0, 0 };
+    struct client_load l2 = { c2, b.name, 20, 'B', 0, 0 };
     pthread_create(&th_c1, NULL, client_load_thread, &l1);
     pthread_create(&th_c2, NULL, client_load_thread, &l2);
     pthread_join(th_c1, NULL);
@@ -775,6 +677,8 @@ static void test_two_clients_concurrent_requests(void) {
     else FAIL("l1 ok=%d/20 fail=%d, l2 ok=%d/20 fail=%d", l1.ok, l1.fails, l2.ok, l2.fails);
     arbitro_client_close(c1);
     arbitro_client_close(c2);
+    host_stop(&a);
+    host_stop(&b);
 }
 
 /* Test 27: handler doesn't reply → timeout */
@@ -785,49 +689,31 @@ static int on_silent(const arbitro_request_t *req, uint8_t *out, uint32_t cap,
     *out_len = 0;
     return ARBITRO_OK;
 }
-static volatile int silent_ready = 0;
-static char silent_name[64];
-static void *silent_thread(void *arg) {
-    (void)arg;
-    arbitro_client_t *sc; arbitro_service_t *svc;
-    if (arbitro_client_connect(arb_test_addr(), arb_test_port(), NULL, &sc) != 0) return NULL;
-    if (arbitro_service_create(sc, silent_name, 100, &svc) != 0) { arbitro_client_close(sc); return NULL; }
-    arbitro_service_handle(svc, "m", on_silent, NULL);
-    silent_ready = 1;
-    arbitro_client_run(sc);
-    arbitro_service_destroy(svc);
-    arbitro_client_close(sc);
-    return NULL;
-}
 static void test_service_handler_crash_returns_timeout(void) {
-    pthread_t th;
+    static const char *const methods[] = { "m" };
+    static const arbitro_svc_handler handlers[] = { on_silent };
+    host_t h;
     T("10.6.9 handler_no_reply → timeout");
-    snprintf(silent_name, sizeof(silent_name), "sil_%llu", (unsigned long long)nowms());
-    silent_ready = 0;
-    pthread_create(&th, NULL, silent_thread, NULL);
-    uint64_t t0 = nowms();
-    while (!silent_ready && nowms() - t0 < 2000) usleep(50000);
-    if (!silent_ready) { FAIL("svc not ready"); return; }
+    if (host_start(&h, "sil", methods, handlers, 1)) { FAIL("svc not ready"); return; }
     arbitro_client_t *c = connect_big();
     uint8_t out[16]; uint32_t olen = 0;
-    int rc = arbitro_request(c, silent_name, "m", (const uint8_t*)"x",1,300,out,sizeof(out),&olen);
+    int rc = arbitro_request(c, h.name, "m", (const uint8_t*)"x",1,100,out,sizeof(out),&olen);
     if (rc == ARBITRO_ERR_TIMEOUT) OK();
     else FAIL("rc=%d (want TIMEOUT)", rc);
     arbitro_client_close(c);
+    host_stop(&h);
 }
 
 /* Test 28: requester disconnects mid-flight.
    Mirrors Rust's many_inflight_publish_wait_wake_on_disconnect: the test
    fails by HANGING, not by which error comes back. A waiter that only
    unblocks when its own timeout expires is a leaked waiter. */
-static volatile int killer_armed = 0;
 static int killer_fd = -1;
 
 static void *socket_killer(void *arg) {
     (void)arg;
-    usleep(300 * 1000);
-    killer_armed = 1;
-    if (killer_fd >= 0) shutdown(killer_fd, SHUT_RDWR);
+    usleep(100 * 1000);
+    shutdown(killer_fd, SHUT_RDWR);
     return NULL;
 }
 
@@ -839,7 +725,6 @@ static void test_request_disconnects_mid_flight(void) {
     T("10.6.10 request_disconnects_mid_flight");
     snprintf(target, sizeof(target), "ghost_%llu", (unsigned long long)nowms());
 
-    killer_armed = 0;
     killer_fd = arbitro_client_fd(c);
     if (killer_fd < 0) {
         FAIL("no fd exposed");
@@ -902,14 +787,12 @@ int main(void) {
     test_request_timeout_no_responder();
     test_request_timeout_slot_leak();
     test_service_multiple_handlers();
-    test_service_two_clients();
     test_service_send_fire_forget();
     test_service_send_no_reply();
     test_two_clients_concurrent_requests();
     test_service_handler_crash_returns_timeout();
     test_request_disconnects_mid_flight();
     test_request_target_stream_missing();
-    printf("=== %d/%d passed, %d skipped, %d failed ===\n",
-           pass, total, skipped, fail);
+    printf("=== %d/%d passed, %d failed ===\n", pass, total, fail);
     return fail ? 1 : 0;
 }

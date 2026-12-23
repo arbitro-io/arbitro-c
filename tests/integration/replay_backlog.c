@@ -75,8 +75,8 @@ int main(void) {
 
     arbitro_client_t *admin = dial();
     if (!admin) {
-        printf("SKIP — no broker at %s:%d\n", arb_test_addr(), arb_test_port());
-        return 0;
+        printf("FAIL — no broker at %s:%d\n", arb_test_addr(), arb_test_port());
+        return 1;
     }
 
     T("prefill: create streams");

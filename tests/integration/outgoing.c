@@ -201,6 +201,54 @@ static int acks_in_a_burst(void)          { return burst(0, 0); }
 static int acks_in_a_burst_nonblock(void) { return burst(0, 1); }
 static int nacks_in_a_burst(void)         { return burst(1, 0); }
 
+/* ── batches of more than one frame ───────────────────────────────────── */
+
+typedef struct { int refuse, frames, entries; } batches_t;
+
+static void take_batches(fake_broker_t *b) {
+    batches_t *s = (batches_t *)b->arg;
+    fb_frame_t f = {0};
+    int fd = fb_accept(b);
+    while (fb_expect(fd, &f, FB_PUBLISH_BATCH) == 0) {
+        s->entries += (int)fb_get(f.body + 4, 4);
+        if (++s->frames == s->refuse) fb_refuse(fd, f.seq, 0x0103);
+        else fb_ok(fd, f.seq, (uint64_t)s->entries);
+    }
+    free(f.body);
+    close(fd);
+}
+
+/* 600 entries are three frames. */
+static int every_part_of_a_batch_counts(void) {
+    static arbitro_batch_entry_t e[600];
+    int i, refuse;
+    for (i = 0; i < 600; i++) {
+        e[i].subject = B("a.b");
+        e[i].subject_len = 3;
+        e[i].payload = B("x");
+        e[i].payload_len = 1;
+    }
+    for (refuse = 0; refuse <= 3; refuse++) {
+        fake_broker_t b;
+        batches_t s = {0};
+        arbitro_client_t *c;
+        uint64_t first = 0;
+        int rc;
+        s.refuse = refuse;
+        fb_start(&b, take_batches, &s);
+        c = fb_dial(&b, NULL);
+        rc = arbitro_publish_batch_sync(c, 1, e, 600, &first);
+        arbitro_client_close(c);
+        fb_stop(&b);
+        CHECK(rc == (refuse ? ARBITRO_ERR_BROKER : ARBITRO_OK), "part %d refused: %s", refuse,
+              arbitro_err_str(rc));
+        if (refuse) continue;
+        CHECK(s.frames == 3 && s.entries == 600, "%d in %d frames", s.entries, s.frames);
+        CHECK(first == 256, "the number of the first part, and not %llu", (unsigned long long)first);
+    }
+    return 1;
+}
+
 /* ── cron ─────────────────────────────────────────────────────────────── */
 
 static void fire(int fd, const char *name) {
@@ -270,6 +318,7 @@ int main(void) {
     fb_run("100,000 acks in a burst", 20, acks_in_a_burst);
     fb_run("100,000 acks in a burst, nonblocking", 20, acks_in_a_burst_nonblock);
     fb_run("50,000 nacks with a delay among 50,000 acks", 20, nacks_in_a_burst);
+    fb_run("every part of a batch counts", 10, every_part_of_a_batch_counts);
     fb_run("every fire of a cron is answered", 10, crons_are_answered);
     return fb_summary();
 }

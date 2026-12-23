@@ -10,11 +10,10 @@
 #include "arbitro/arbitro.h"
 #include "test_addr.h"
 
-static int total = 0, pass = 0, fail = 0, skipped = 0;
+static int total = 0, pass = 0, fail = 0;
 #define T(name) do { total++; printf("[%d] %s ... ", total, name); fflush(stdout); } while(0)
 #define OK() do { pass++; printf("PASS\n"); } while(0)
 #define FAIL(fmt, ...) do { fail++; printf("FAIL — " fmt "\n", ##__VA_ARGS__); } while(0)
-#define SKIP(reason) do { skipped++; printf("SKIP — %s\n", reason); } while(0)
 
 static uint64_t nowms(void) {
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -85,7 +84,8 @@ static void grp_cb(arbitro_msg_t *m, void *ud) {
 }
 
 /* Nacks the first delivery with a delay, acks every redelivery after it. */
-#define NACK_DELAY_MS 1000
+#define NACK_DELAY_MS 300
+#define ACK_WAIT_MS   300
 static volatile int nd_hits = 0;
 
 static void nack_delay_cb(arbitro_msg_t *m, void *ud) {
@@ -156,9 +156,12 @@ static void t_subscribe_deliver_new_only(void) {
     arbitro_consumer_create(c, n, &ccfg, &cid);
     hits = 0;
     arbitro_subscribe(c, sid, cid, ack_cb, NULL);
-    uint64_t t0 = nowms();
-    while (nowms() - t0 < 500) arbitro_client_poll(c, 100);
-    if (hits == 0) OK(); else FAIL("expected 0, got %d", hits);
+    /* The ten would come before it. */
+    uint64_t newest = 0;
+    pub(c, sid, n, "a", &newest);
+    arb_expect(c, &hits, 1);
+    if (hits == 1 && last_seq == newest) OK();
+    else FAIL("expected only the new one, got %d", hits);
     arbitro_client_close(c);
 }
 
@@ -177,15 +180,13 @@ static void t_subscribe_deliver_by_start_seq(void) {
     ccfg.name="cSseq"; ccfg.filter=arb_slice(n); ccfg.ack_policy=ARBITRO_ACK_EXPLICIT;
     ccfg.max_inflight=100; ccfg.ack_wait_ms=30000;
     ccfg.deliver_policy = 2;
-    /* header doesn't expose start_seq field — SKIP if API can't set */
+    ccfg.start_seq = seq - 4;
     arbitro_consumer_create(c, n, &ccfg, &cid);
     hits = 0;
     arbitro_subscribe(c, sid, cid, ack_cb, NULL);
-    uint64_t t0 = nowms();
-    while (nowms() - t0 < 1500) arbitro_client_poll(c, 100);
-    /* Without explicit start_seq the broker likely defaults; accept any 0..20.
-       Report as informational — this only checks the API doesn't crash. */
-    if (hits >= 0) OK(); else FAIL("hits=%d", hits);
+    arb_expect(c, &hits, 5);
+    if (hits == 5 && last_seq == seq) OK();
+    else FAIL("expected the last 5, got %d", hits);
     arbitro_client_close(c);
 }
 
@@ -210,8 +211,7 @@ static void t_subscribe_wildcard_single(void) {
         const char *f = arb_scoped(n, "orders.*");
         arbitro_subscribe_filter(c, sid, cid, (const uint8_t*)f, arb_slen(f), ack_cb, NULL);
     }
-    uint64_t t0 = nowms();
-    while (nowms() - t0 < 1500) arbitro_client_poll(c, 100);
+    arb_expect(c, &hits, 2);
     if (hits == 2) OK(); else FAIL("expected 2, got %d", hits);
     arbitro_client_close(c);
 }
@@ -237,8 +237,7 @@ static void t_subscribe_wildcard_multi(void) {
         const char *f = arb_scoped(n, "orders.>");
         arbitro_subscribe_filter(c, sid, cid, (const uint8_t*)f, arb_slen(f), ack_cb, NULL);
     }
-    uint64_t t0 = nowms();
-    while (nowms() - t0 < 1500) arbitro_client_poll(c, 100);
+    arb_expect(c, &hits, 3);
     if (hits == 3) OK(); else FAIL("expected 3, got %d", hits);
     arbitro_client_close(c);
 }
@@ -259,8 +258,7 @@ static void t_max_inflight_enforced(void) {
         pub(c, sid, n, "a", NULL);
     hits = 0;
     arbitro_subscribe(c, sid, cid, noack_cb, NULL);
-    uint64_t t0 = nowms();
-    while (nowms() - t0 < 1500) arbitro_client_poll(c, 100);
+    arb_expect(c, &hits, 10);
     if (hits == 10) OK(); else FAIL("expected 10 delivered, got %d", hits);
     arbitro_client_close(c);
 }
@@ -275,7 +273,7 @@ static void t_ack_wait_redelivery(void) {
     scfg.subject_filter = arb_slice(n);
     arbitro_stream_upsert(c, n, &scfg, &sid);
     ccfg.name="cAw"; ccfg.filter=arb_slice(n); ccfg.ack_policy=ARBITRO_ACK_EXPLICIT;
-    ccfg.max_inflight=100; ccfg.ack_wait_ms=800;
+    ccfg.max_inflight=100; ccfg.ack_wait_ms=ACK_WAIT_MS;
     arbitro_consumer_create(c, n, &ccfg, &cid);
     pub(c, sid, n, "a", NULL);
     hits = 0;
@@ -292,35 +290,10 @@ static void t_ack_wait_redelivery(void) {
         return;
     }
     uint64_t t_first = nowms();
-    while (hits < 2 && nowms() - t_first < 6 * 800) arbitro_client_poll(c, 100);
-    if (hits >= 2) OK();
-    else FAIL("no redelivery %llums after first delivery (ack_wait=800ms)",
-              (unsigned long long)(nowms() - t_first));
-    arbitro_client_close(c);
-}
-
-/* 8 */
-static void t_max_deliver_dlq(void) {
-    arbitro_client_t *c = connect_big();
-    arbitro_stream_cfg_t scfg={0}; arbitro_consumer_cfg_t ccfg={0};
-    uint32_t sid, cid;
-    char n[64]; mk_name(n, sizeof(n), "md");
-    T("10.2.8 max_deliver cap");
-    /* No delivery cap exists anywhere in the product, so there is nothing
-       to assert here yet:
-         - No client serialises one. Rust, Go, TS and C all encode the same
-           11 CreateConsumer fields and a delivery cap is not among them;
-           `cfg->max_deliver` is accepted and dropped on the floor.
-         - The broker's nearest primitive, `max_nack`, counts only
-           nack-driven redeliveries — never ack_wait timeouts, which is what
-           this scenario produces.
-         - `max_nack` is itself inert: exceeding it redelivers instead of
-           dropping (shard/handlers.rs), because the broker-native DLQ is
-           not implemented. That is a deliberate anti-data-loss hotfix.
-       Re-enable this test with the DLQ work, and assert nack-driven
-       redeliveries rather than ack_wait expiry. */
-    (void)scfg; (void)ccfg; (void)sid; (void)cid; (void)n;
-    SKIP("no delivery cap on the wire or in the broker (DLQ not implemented)");
+    while (hits < 2 && nowms() - t_first < 4000) arbitro_client_poll(c, 100);
+    if (hits >= 2 && nowms() - t_first >= ACK_WAIT_MS / 2) OK();
+    else FAIL("%d deliveries, %llums after the first one (ack_wait=%dms)",
+              hits, (unsigned long long)(nowms() - t_first), ACK_WAIT_MS);
     arbitro_client_close(c);
 }
 
@@ -480,9 +453,12 @@ static void t_wildcard_no_match(void) {
         const char *f = arb_scoped(n, "does.not.match.>");
         arbitro_subscribe_filter(c, sid, cid, (const uint8_t*)f, arb_slen(f), ack_cb, NULL);
     }
-    uint64_t t0 = nowms();
-    while (nowms() - t0 < 700) arbitro_client_poll(c, 100);
-    if (hits == 0) OK(); else FAIL("expected 0, got %d", hits);
+    /* The five would come before it. */
+    uint64_t matching = 0;
+    pub(c, sid, n, "does.not.match.x", &matching);
+    arb_expect(c, &hits, 1);
+    if (hits == 1 && last_seq == matching) OK();
+    else FAIL("expected only the one that matches, got %d", hits);
     arbitro_client_close(c);
 }
 
@@ -505,16 +481,11 @@ static void t_unsubscribe_stops_delivery(void) {
     while (hits < 1 && nowms() - t0 < 2000) arbitro_client_poll(c, 100);
     int before = hits;
     arbitro_unsubscribe(c, cid);
-    /* drain any in-flight briefly */
-    t0 = nowms();
-    while (nowms() - t0 < 200) arbitro_client_poll(c, 50);
-    int mid = hits;
     for (int i = 0; i < 5; i++)
         pub(c, sid, n, "a", NULL);
-    t0 = nowms();
-    while (nowms() - t0 < 700) arbitro_client_poll(c, 100);
-    if (before >= 1 && hits == mid) OK();
-    else FAIL("before=%d mid=%d after=%d", before, mid, hits);
+    arb_expect(c, &hits, before);
+    if (before == 1 && hits == before) OK();
+    else FAIL("before=%d after=%d", before, hits);
     arbitro_client_close(c);
 }
 
@@ -544,8 +515,7 @@ static void t_subject_limits_multiple_patterns(void) {
         pub(c, sid, n, "bar.x", NULL);
     hits = 0;
     arbitro_subscribe(c, sid, cid, noack_cb, NULL);
-    uint64_t t0 = nowms();
-    while (nowms() - t0 < 1500) arbitro_client_poll(c, 100);
+    arb_expect(c, &hits, 3);
     if (hits == 3) OK(); else FAIL("expected 3 (1+2), got %d", hits);
     arbitro_client_close(c);
 }
@@ -623,12 +593,6 @@ static void t_batch_ack_flushes_at_cap(void) {
     arbitro_subscribe(c, sid, cid, ack_cb, NULL);
     uint64_t t0 = nowms();
     while (hits < 260 && nowms() - t0 < 4000) arbitro_client_poll(c, 100);
-    /* poll() flushes acks BEFORE dispatching, so the acks queued by the
-       final dispatch are still buffered when the loop exits — sampling
-       acks_sent here measures where polling stopped, not the batcher.
-       Drain the tail first, then require every ack to have gone out: 260
-       queued through a 256-slot ring can only survive if the cap flush
-       fired mid-dispatch. */
     arbitro_client_flush_acks(c);
     arbitro_metrics_t m; arbitro_client_metrics(c, &m);
     if (hits == 260 && m.acks_sent == 260) OK();
@@ -729,13 +693,7 @@ static void t_nack_with_delay(void) {
     nd_hits = 0;
     arbitro_subscribe(c, sid, cid, nack_delay_cb, NULL);
 
-    /* The nack cannot have reached the broker before this instant, because
-       nothing has been delivered yet. arbitro_client_poll flushes buffered
-       nacks as part of its cycle, so the nack may well go out INSIDE the
-       loop below rather than at the explicit flush after it — timing from
-       the flush would then measure from after the broker's timer had
-       already started, and report a redelivery as early when it was not.
-       `t_earliest` is the only baseline that cannot flatter the broker. */
+    /* Nothing was delivered yet, so the nack can not leave before this. */
     uint64_t t_earliest = nowms();
     while (nd_hits < 1 && nowms() - t_earliest < 4000)
         arbitro_client_poll(c, 100);
@@ -860,11 +818,10 @@ static void t_ack_unknown_seq_ignored(void) {
     fake.seq = 99999999ULL;
     arbitro_msg_ack(&fake);
     arbitro_client_flush_acks(c);
-    /* now verify connection still healthy — ping + a new publish */
-    t0 = nowms();
-    while (nowms() - t0 < 300) arbitro_client_poll(c, 50);
-    if (arbitro_client_is_connected(c)) OK();
-    else FAIL("disconnected after bogus ack");
+    /* A request on the same connection is answered after the ack was read. */
+    int after = pub(c, sid, n, "a", NULL);
+    if (after == ARBITRO_OK && arbitro_client_is_connected(c)) OK();
+    else FAIL("after a bogus ack: %s", arbitro_err_str(after));
     arbitro_client_close(c);
 }
 
@@ -895,10 +852,9 @@ static void t_ack_after_unsubscribe_ignored(void) {
     fake.seq = last_seq;
     arbitro_msg_ack(&fake);
     arbitro_client_flush_acks(c);
-    t0 = nowms();
-    while (nowms() - t0 < 300) arbitro_client_poll(c, 50);
-    if (arbitro_client_is_connected(c)) OK();
-    else FAIL("disconnected after post-unsub ack");
+    int after = pub(c, sid, n, "a", NULL);
+    if (after == ARBITRO_OK && arbitro_client_is_connected(c)) OK();
+    else FAIL("after an ack behind the unsubscribe: %s", arbitro_err_str(after));
     arbitro_client_close(c);
 }
 
@@ -911,7 +867,6 @@ int main(void) {
     t_subscribe_wildcard_multi();
     t_max_inflight_enforced();
     t_ack_wait_redelivery();
-    t_max_deliver_dlq();
     t_two_consumers_same_stream();
     t_group_consumers_load_balance();
     t_fanout_mode();
@@ -928,7 +883,6 @@ int main(void) {
     t_msg_copy_outlives_delivery();
     t_ack_unknown_seq_ignored();
     t_ack_after_unsubscribe_ignored();
-    printf("=== %d/%d passed (%d failed, %d skipped) ===\n",
-           pass, total, fail, skipped);
+    printf("=== %d/%d passed (%d failed) ===\n", pass, total, fail);
     return fail ? 1 : 0;
 }

@@ -1,51 +1,21 @@
+#ifndef _WIN32
+#define _POSIX_C_SOURCE 200112L
+#endif
+
 #include "test_harness.h"
-#include "arbitro/arbitro.h"
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-
-static const char *get_addr(void) {
-    static char host[128];
-    const char *addr = getenv("ARBITRO_ADDR");
-    if (!addr) return "127.0.0.1";
-    {
-        const char *colon = strchr(addr, ':');
-        if (colon) {
-            size_t n = (size_t)(colon - addr);
-            if (n >= sizeof(host)) n = sizeof(host) - 1;
-            memcpy(host, addr, n);
-            host[n] = '\0';
-            return host;
-        }
-    }
-    return addr;
-}
-
-static uint16_t get_port(void) {
-    const char *addr = getenv("ARBITRO_ADDR");
-    if (addr) {
-        const char *colon = strchr(addr, ':');
-        if (colon) return (uint16_t)atoi(colon + 1);
-    }
-    return ARBITRO_DEFAULT_PORT;
-}
+#include "integration/test_addr.h"
 
 static int try_connect(arbitro_client_t **out) {
     arbitro_opts_t opts;
     arbitro_opts_init(&opts);
     opts.connect_timeout_ms = 2000;
     opts.request_timeout_ms = 5000;
-    return arbitro_client_connect(get_addr(), get_port(), &opts, out);
+    return arbitro_client_connect(arb_test_addr(), arb_test_port(), &opts, out);
 }
 
 ARB_TEST(test_connect_hello) {
     arbitro_client_t *c;
     int rc = try_connect(&c);
-    if (rc == ARBITRO_ERR_CONNECT) {
-        fprintf(stderr, "  SKIP %s (broker unreachable)\n", arb__test_current);
-        arb__test_pass++;
-        return;
-    }
     ARB_ASSERT_EQ(rc, ARBITRO_OK);
     ARB_ASSERT(arbitro_client_is_connected(c));
     arbitro_client_close(c);
@@ -69,11 +39,6 @@ ARB_TEST(test_pub_sub_roundtrip) {
     int rc, i;
 
     rc = try_connect(&c);
-    if (rc == ARBITRO_ERR_CONNECT) {
-        fprintf(stderr, "  SKIP %s (broker unreachable)\n", arb__test_current);
-        arb__test_pass++;
-        return;
-    }
     ARB_ASSERT_EQ(rc, ARBITRO_OK);
 
     scfg.subject_filter = "integ-test.>";
@@ -113,11 +78,6 @@ ARB_TEST(test_publish_sync_seq) {
     int rc;
 
     rc = try_connect(&c);
-    if (rc == ARBITRO_ERR_CONNECT) {
-        fprintf(stderr, "  SKIP %s (broker unreachable)\n", arb__test_current);
-        arb__test_pass++;
-        return;
-    }
     ARB_ASSERT_EQ(rc, ARBITRO_OK);
 
     scfg.subject_filter = "integ-sync.>";
@@ -148,11 +108,6 @@ ARB_TEST(test_batch_publish) {
     int rc;
 
     rc = try_connect(&c);
-    if (rc == ARBITRO_ERR_CONNECT) {
-        fprintf(stderr, "  SKIP %s (broker unreachable)\n", arb__test_current);
-        arb__test_pass++;
-        return;
-    }
     ARB_ASSERT_EQ(rc, ARBITRO_OK);
 
     scfg.subject_filter = "integ-batch.>";
@@ -196,11 +151,6 @@ ARB_TEST(test_stream_purge) {
     int rc;
 
     rc = try_connect(&c);
-    if (rc == ARBITRO_ERR_CONNECT) {
-        fprintf(stderr, "  SKIP %s (broker unreachable)\n", arb__test_current);
-        arb__test_pass++;
-        return;
-    }
     ARB_ASSERT_EQ(rc, ARBITRO_OK);
 
     scfg.subject_filter = "integ-purge.>";
@@ -214,6 +164,7 @@ ARB_TEST(test_stream_purge) {
 
     rc = arbitro_stream_purge(c, "integ-purge", &purged);
     ARB_ASSERT_EQ(rc, ARBITRO_OK);
+    ARB_ASSERT_EQ(purged, 1);
 
     arbitro_client_close(c);
     ARB_PASS();
@@ -227,11 +178,6 @@ ARB_TEST(test_metrics) {
     int rc;
 
     rc = try_connect(&c);
-    if (rc == ARBITRO_ERR_CONNECT) {
-        fprintf(stderr, "  SKIP %s (broker unreachable)\n", arb__test_current);
-        arb__test_pass++;
-        return;
-    }
     ARB_ASSERT_EQ(rc, ARBITRO_OK);
 
     scfg.subject_filter = "integ-metrics.>";
@@ -266,11 +212,6 @@ ARB_TEST(test_get_pending) {
     int rc;
 
     rc = try_connect(&c);
-    if (rc == ARBITRO_ERR_CONNECT) {
-        fprintf(stderr, "  SKIP %s (broker unreachable)\n", arb__test_current);
-        arb__test_pass++;
-        return;
-    }
     ARB_ASSERT_EQ(rc, ARBITRO_OK);
 
     scfg.subject_filter = "integ-pending.>";
@@ -299,14 +240,15 @@ ARB_TEST(test_get_pending) {
 
     rc = arbitro_get_pending(c, consumer_id, &pending);
     ARB_ASSERT_EQ(rc, ARBITRO_OK);
-    ARB_ASSERT(pending >= 1);
+    ARB_ASSERT_EQ(pending, 1);
 
+    arbitro_stream_delete(c, "integ-pending", 0);
     arbitro_client_close(c);
     ARB_PASS();
 }
 
 int main(void) {
     fprintf(stdout, "arbitro-c integration tests\n");
-    fprintf(stdout, "broker: %s:%u\n\n", get_addr(), (unsigned)get_port());
+    fprintf(stdout, "broker: %s:%u\n\n", arb_test_addr(), (unsigned)arb_test_port());
     ARB_RUN_TESTS();
 }

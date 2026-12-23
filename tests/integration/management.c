@@ -351,6 +351,28 @@ static int a_delayed_publish_is_sent_once(void) {
     return 1;
 }
 
+static int on_fire(const arbitro_cron_fire_t *fire, void *ud) {
+    (void)fire;
+    (void)ud;
+    return 0;
+}
+
+static int a_cron_delete_is_answered(void) {
+    live_t l;
+    uint64_t t0;
+    if (!live(&l, "mcron", 0)) return 0;
+    CHECK(arbitro_cron_create(l.c, l.name, "every 1h", NULL, on_fire, NULL) == ARBITRO_ERR_BROKER &&
+              arbitro_client_errcode(l.c) == ARBITRO_ERRCODE_INVALID_SCHEDULE,
+          "a schedule that is none: %s", arbitro_errcode_str(arbitro_client_errcode(l.c)));
+    CHECK(arbitro_cron_create(l.c, l.name, "0 0 * * *", NULL, on_fire, NULL) == 0, "create: %s",
+          arbitro_errcode_str(arbitro_client_errcode(l.c)));
+    t0 = fb_now();
+    CHECK(arbitro_cron_delete(l.c, l.name) == 0, "delete");
+    CHECK(fb_now() - t0 < 1000, "answered after %d ms", (int)(fb_now() - t0));
+    live_end(&l);
+    return 1;
+}
+
 int main(void) {
     printf("=== management ===\n");
     fb_run("an upsert of a stream that is refused is an error", 5, refused_stream_upsert_is_an_error);
@@ -362,6 +384,7 @@ int main(void) {
     fb_run("an upsert of what is there", 5, upsert_twice_is_the_same);
     fb_run("data is kept, or the call fails", 5, data_is_kept_or_the_call_fails);
     fb_run("a delay over 7 days is refused", 5, a_delay_has_a_limit);
+    fb_run("a cron delete is answered", 5, a_cron_delete_is_answered);
     fb_run("the client says why the broker refused", 5, the_client_says_why);
     fb_run("a delayed publish with an id is stored once", 8, a_delayed_publish_is_sent_once);
     return fb_summary();

@@ -28,16 +28,17 @@
 #include "arbitro/arbitro.h"
 #include "test_addr.h"
 
-static int total = 0, pass = 0, fail = 0, skipped = 0;
+static int total = 0, pass = 0, fail = 0;
 #define T(name) do { total++; printf("[%d] %s ... ", total, name); fflush(stdout); } while(0)
 #define OK() do { pass++; printf("PASS\n"); } while(0)
 #define FAIL(fmt, ...) do { fail++; printf("FAIL — " fmt "\n", ##__VA_ARGS__); } while(0)
-#define SKIP(reason) do { skipped++; printf("SKIP — %s\n", reason); } while(0)
 
 #define FAN_ORDERS   3
 #define FAN_PAYMENTS 2
 #define FAN_AUDIT    1
 #define FAN_TOTAL    (FAN_ORDERS + FAN_PAYMENTS + FAN_AUDIT)
+/* What the three subscriptions of a trio see together. */
+#define FAN_SEEN     (FAN_ORDERS + FAN_PAYMENTS + FAN_TOTAL)
 
 #define MAX_HITS 64
 
@@ -84,20 +85,16 @@ static arbitro_client_t *dial(void) {
     return c;
 }
 
-/* Reads until every subscription goes quiet. A fixed sleep would either be
-   flaky or slow; polling until two consecutive rounds add nothing is both
-   fast when the broker is and patient when it is not. */
-static void drain_all(arbitro_client_t **cs, int ncs, sink_t **sinks, int nsinks) {
-    int quiet = 0, i, before;
-    while (quiet < 2) {
-        before = 0;
-        for (i = 0; i < nsinks; i++) before += sinks[i]->n;
-        for (i = 0; i < ncs; i++) arbitro_client_poll(cs[i], 200);
-        {
-            int after = 0;
-            for (i = 0; i < nsinks; i++) after += sinks[i]->n;
-            quiet = (after == before) ? quiet + 1 : 0;
-        }
+/* Reads until `want` have come, and a moment more for what must not. */
+static void drain_all(arbitro_client_t **cs, int ncs, sink_t **sinks, int nsinks, int want) {
+    uint64_t end = nowms() + 5000;
+    int i, got = 0, settled = 0;
+    while (nowms() < end) {
+        for (i = 0; i < ncs; i++) arbitro_client_poll(cs[i], 5);
+        for (i = 0, got = 0; i < nsinks; i++) got += sinks[i]->n;
+        if (got < want || settled) continue;
+        settled = 1;
+        end = nowms() + ARB_QUIET_MS;
     }
 }
 
@@ -231,7 +228,7 @@ static void t_same_connection(void) {
 
     T("filtered subs on one consumer, same connection");
     c = dial();
-    if (!c) { SKIP("no broker"); return; }
+    if (!c) { FAIL("no broker"); return; }
 
     mk_name(stream, sizeof(stream), "same");
     mk_name(cons, sizeof(cons), "c");
@@ -253,7 +250,7 @@ static void t_same_connection(void) {
     }
 
     sinks[0] = &o; sinks[1] = &p; sinks[2] = &a;
-    drain_all(&c, 1, sinks, 3);
+    drain_all(&c, 1, sinks, 3, FAN_SEEN);
 
     if (check_outcome("same-conn", &o, &p, &a) || check_distinct_ids(&o, &p, &a))
         FAIL("fanout");
@@ -276,7 +273,7 @@ static void t_across_connections(void) {
 
     T("filtered subs on one consumer, across connections");
     admin = dial();
-    if (!admin) { SKIP("no broker"); return; }
+    if (!admin) { FAIL("no broker"); return; }
 
     mk_name(stream, sizeof(stream), "across");
     mk_name(cons, sizeof(cons), "c");
@@ -307,7 +304,7 @@ static void t_across_connections(void) {
 
     cs[0] = c1; cs[1] = c2; cs[2] = c3;
     sinks[0] = &o; sinks[1] = &p; sinks[2] = &a;
-    drain_all(cs, 3, sinks, 3);
+    drain_all(cs, 3, sinks, 3, FAN_SEEN);
 
     bad = check_outcome("across-conn", &o, &p, &a);
     if (bad) FAIL("counts"); else OK();
@@ -330,7 +327,7 @@ static void t_four_connections(void) {
 
     T("filtered subs on four connections");
     admin = dial();
-    if (!admin) { SKIP("no broker"); return; }
+    if (!admin) { FAIL("no broker"); return; }
 
     mk_name(stream, sizeof(stream), "four");
     mk_name(cons, sizeof(cons), "c");
@@ -362,7 +359,7 @@ static void t_four_connections(void) {
 
     cs[0] = c1; cs[1] = c2; cs[2] = c3; cs[3] = c4;
     sinks[0] = &o; sinks[1] = &p; sinks[2] = &a; sinks[3] = &a2;
-    drain_all(cs, 4, sinks, 4);
+    drain_all(cs, 4, sinks, 4, FAN_SEEN + FAN_TOTAL);
 
     bad = check_outcome("four-conn", &o, &p, &a);
     if (a2.n != FAN_TOTAL) {
@@ -390,7 +387,7 @@ static void t_nine_consumers(void) {
 
     T("nine consumers, each with three filtered subscriptions");
     c = dial();
-    if (!c) { SKIP("no broker"); return; }
+    if (!c) { FAIL("no broker"); return; }
 
     mk_name(stream, sizeof(stream), "nine");
     if (setup_stream(c, stream, &sid) != ARBITRO_OK) {
@@ -416,7 +413,7 @@ static void t_nine_consumers(void) {
         FAIL("publish fixture"); cleanup(c, stream); arbitro_client_close(c); return;
     }
 
-    drain_all(&c, 1, sinks, 27);
+    drain_all(&c, 1, sinks, 27, 9 * FAN_SEEN);
 
     /* Every consumer is independent: nine complete copies of the outcome,
        not nine shares of one. */
@@ -443,7 +440,7 @@ static void t_two_consumers_share_filter(void) {
 
     T("two consumers may share one filter");
     admin = dial();
-    if (!admin) { SKIP("no broker"); return; }
+    if (!admin) { FAIL("no broker"); return; }
 
     mk_name(stream, sizeof(stream), "share");
     mk_name(n1, sizeof(n1), "one");
@@ -478,7 +475,7 @@ static void t_two_consumers_share_filter(void) {
 
     cs[0] = c1; cs[1] = c2;
     sinks[0] = &s1; sinks[1] = &s2;
-    drain_all(cs, 2, sinks, 2);
+    drain_all(cs, 2, sinks, 2, 2 * FAN_ORDERS);
 
     /* The same filter on two consumers is not a split: each gets its own
        full copy, because a consumer is the unit of delivery. */
@@ -502,7 +499,7 @@ static void t_two_consumers_same_name(void) {
 
     T("two consumers with the same name resolve to one");
     admin = dial();
-    if (!admin) { SKIP("no broker"); return; }
+    if (!admin) { FAIL("no broker"); return; }
 
     mk_name(stream, sizeof(stream), "samename");
     mk_name(name, sizeof(name), "dup");
@@ -542,6 +539,6 @@ int main(void) {
     t_two_consumers_share_filter();
     t_two_consumers_same_name();
 
-    printf("\n%d tests: %d pass, %d fail, %d skip\n", total, pass, fail, skipped);
+    printf("\n%d tests: %d pass, %d fail\n", total, pass, fail);
     return fail == 0 ? 0 : 1;
 }

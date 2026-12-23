@@ -1,44 +1,19 @@
+#ifndef _WIN32
+#define _POSIX_C_SOURCE 200112L
+#endif
+
 #include "test_harness.h"
-#include "arbitro/arbitro.h"
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
+#include "integration/test_addr.h"
 
 /* Mirrors the Rust e2e suite for arbitro_queue_subscribe. Runs against a real
    broker -- compiling is not evidence that a queue distributes anything. */
-
-static const char *qs_addr(void) {
-    static char host[128];
-    const char *addr = getenv("ARBITRO_ADDR");
-    if (!addr) return "127.0.0.1";
-    {
-        const char *colon = strchr(addr, ':');
-        if (colon) {
-            size_t n = (size_t)(colon - addr);
-            if (n >= sizeof(host)) n = sizeof(host) - 1;
-            memcpy(host, addr, n);
-            host[n] = '\0';
-            return host;
-        }
-    }
-    return addr;
-}
-
-static uint16_t qs_port(void) {
-    const char *addr = getenv("ARBITRO_ADDR");
-    if (addr) {
-        const char *colon = strchr(addr, ':');
-        if (colon) return (uint16_t)atoi(colon + 1);
-    }
-    return ARBITRO_DEFAULT_PORT;
-}
 
 static int qs_connect(arbitro_client_t **out) {
     arbitro_opts_t opts;
     arbitro_opts_init(&opts);
     opts.connect_timeout_ms = 2000;
     opts.request_timeout_ms = 5000;
-    return arbitro_client_connect(qs_addr(), qs_port(), &opts, out);
+    return arbitro_client_connect(arb_test_addr(), arb_test_port(), &opts, out);
 }
 
 static int qs_seen[64];
@@ -64,11 +39,6 @@ ARB_TEST(test_queue_delivers_each_job_once) {
     int rc, i;
 
     rc = qs_connect(&c);
-    if (rc == ARBITRO_ERR_CONNECT) {
-        fprintf(stderr, "  SKIP %s (broker unreachable)\n", arb__test_current);
-        arb__test_pass++;
-        return;
-    }
     ARB_ASSERT_EQ(rc, ARBITRO_OK);
 
     scfg.subject_filter = "cqs-once.>";
@@ -112,11 +82,6 @@ ARB_TEST(test_queue_one_consumer_per_name) {
     int rc;
 
     rc = qs_connect(&a);
-    if (rc == ARBITRO_ERR_CONNECT) {
-        fprintf(stderr, "  SKIP %s (broker unreachable)\n", arb__test_current);
-        arb__test_pass++;
-        return;
-    }
     ARB_ASSERT_EQ(rc, ARBITRO_OK);
 
     scfg.subject_filter = "cqs-count.>";
@@ -158,11 +123,6 @@ ARB_TEST(test_queue_null_cfg_defaults_to_stream_name) {
     int rc;
 
     rc = qs_connect(&c);
-    if (rc == ARBITRO_ERR_CONNECT) {
-        fprintf(stderr, "  SKIP %s (broker unreachable)\n", arb__test_current);
-        arb__test_pass++;
-        return;
-    }
     ARB_ASSERT_EQ(rc, ARBITRO_OK);
 
     scfg.subject_filter = "cqs-default.>";
@@ -210,11 +170,6 @@ ARB_TEST(test_queue_redelivers_nacked_job) {
     int rc;
 
     rc = qs_connect(&c);
-    if (rc == ARBITRO_ERR_CONNECT) {
-        fprintf(stderr, "  SKIP %s (broker unreachable)\n", arb__test_current);
-        arb__test_pass++;
-        return;
-    }
     ARB_ASSERT_EQ(rc, ARBITRO_OK);
 
     scfg.subject_filter = "cqs-redeliver.>";

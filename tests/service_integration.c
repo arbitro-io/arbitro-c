@@ -3,55 +3,19 @@
 #endif
 
 #include "test_harness.h"
-#include "arbitro/arbitro.h"
+#include "integration/test_addr.h"
 
 #include <pthread.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <time.h>
 
 /* Mirrors arbitro-ts/tests/29-service-queue.test.ts. Runs against a real
    broker -- compiling is not evidence that two instances share a load. */
-
-static const char *svc_addr(void) {
-    static char host[128];
-    const char *addr = getenv("ARBITRO_ADDR");
-    if (!addr) return "127.0.0.1";
-    {
-        const char *colon = strchr(addr, ':');
-        if (colon) {
-            size_t n = (size_t)(colon - addr);
-            if (n >= sizeof(host)) n = sizeof(host) - 1;
-            memcpy(host, addr, n);
-            host[n] = '\0';
-            return host;
-        }
-    }
-    return addr;
-}
-
-static uint16_t svc_port(void) {
-    const char *addr = getenv("ARBITRO_ADDR");
-    if (addr) {
-        const char *colon = strchr(addr, ':');
-        if (colon) return (uint16_t)atoi(colon + 1);
-    }
-    return ARBITRO_DEFAULT_PORT;
-}
 
 static int svc_connect(arbitro_client_t **out) {
     arbitro_opts_t opts;
     arbitro_opts_init(&opts);
     opts.connect_timeout_ms = 2000;
     opts.request_timeout_ms = 5000;
-    return arbitro_client_connect(svc_addr(), svc_port(), &opts, out);
-}
-
-static uint64_t svc_now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+    return arbitro_client_connect(arb_test_addr(), arb_test_port(), &opts, out);
 }
 
 /* The broker is shared and keeps no per-run isolation: a leftover
@@ -59,7 +23,7 @@ static uint64_t svc_now_ms(void) {
 static void svc_unique(char *dst, size_t cap, const char *tag) {
     static unsigned seq = 0;
     snprintf(dst, cap, "%s%llu%u", tag,
-             (unsigned long long)(svc_now_ms() % 100000000ull), ++seq);
+             (unsigned long long)(arb_now_ms() % 100000000ull), ++seq);
 }
 
 #define MI_REQUESTS 12

@@ -73,7 +73,7 @@ if(ARBITRO_BUILD_TESTS)
 
     # One program per file. unit_tests, connection, outgoing, phase10_reconnect
     # and tls bring their own broker; the others need one at ARBITRO_ADDR.
-    file(GLOB ARBITRO_TEST_SOURCES
+    file(GLOB ARBITRO_TEST_SOURCES CONFIGURE_DEPENDS
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/*.c
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/*.c)
     if(WIN32)
@@ -94,7 +94,7 @@ if(ARBITRO_BUILD_TESTS)
         # glibc hides usleep() under strict C99.
         target_compile_definitions(${test_name} PRIVATE _DEFAULT_SOURCE)
         add_test(NAME ${test_name} COMMAND ${test_name})
-        set_tests_properties(${test_name} PROPERTIES TIMEOUT 60)
+        set_tests_properties(${test_name} PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
     endforeach()
 
     if(NOT WIN32)

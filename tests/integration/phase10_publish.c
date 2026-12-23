@@ -13,7 +13,6 @@
 static int total = 0, pass = 0, fail = 0;
 #define T(name) do { total++; printf("[%d] %s ... ", total, name); fflush(stdout); } while(0)
 #define OK() do { pass++; printf("PASS\n"); } while(0)
-#define SKIP(reason) do { printf("SKIP — %s\n", reason); } while(0)
 #define FAIL(fmt, ...) do { fail++; printf("FAIL — " fmt "\n", ##__VA_ARGS__); } while(0)
 
 static uint64_t nowms(void) {
@@ -73,11 +72,10 @@ static void test_publish_fire_forget(void) {
     const char *subj = arb_scoped(n, "a");
     for (int i = 0; i < 100; i++)
         arbitro_publish(c, sid, (const uint8_t*)subj, arb_slen(subj), (const uint8_t*)"x", 1);
-    arbitro_client_flush(c);
-    usleep(300000);
-    arbitro_stream_info_t info;
-    int rc = arbitro_stream_info(c, n, &info);
-    if (rc == 0) OK(); else FAIL("stream_info rc=%d", rc);
+    uint64_t purged = 0;
+    int rc = arbitro_stream_purge(c, n, &purged);
+    if (rc == 0 && purged == 100) OK();
+    else FAIL("rc=%d, %llu of 100 were there", rc, (unsigned long long)purged);
     arbitro_client_close(c);
 }
 
@@ -137,7 +135,7 @@ static void test_publish_with_id_no_dedup_after_window(void) {
     char n[64]; mk_stream_name(n, sizeof(n), "nd");
     T("10.1.4 publish_with_id no dedup after window");
     scfg.subject_filter = arb_slice(n);
-    scfg.idempotency_window_ms = 500;
+    scfg.idempotency_window_ms = 200;
     int rcu = arbitro_stream_upsert(c, n, &scfg, &sid);
     if (rcu) { FAIL("upsert rc=%d", rcu); arbitro_client_close(c); return; }
     const char *subj = arb_scoped(n, "a");
@@ -145,17 +143,18 @@ static void test_publish_with_id_no_dedup_after_window(void) {
     int r1 = arbitro_publish_sync_with_id(c, sid, (const uint8_t*)subj, arb_slen(subj),
                                           (const uint8_t*)"mid2", 4,
                                           (const uint8_t*)"x", 1, &s1);
-    usleep(1500000); /* > 3x window */
-    int r2 = arbitro_publish_sync_with_id(c, sid, (const uint8_t*)subj, arb_slen(subj),
+    uint64_t t0 = nowms();
+    int r2;
+    do {
+        usleep(20000);
+        r2 = arbitro_publish_sync_with_id(c, sid, (const uint8_t*)subj, arb_slen(subj),
                                           (const uint8_t*)"mid2", 4,
                                           (const uint8_t*)"x", 1, &s2);
-    /* Broker lazy-expires idempotency entries; after window+eviction, the
-     * republish either gets a new seq (dedup expired) OR still returns
-     * ERR_BROKER (entry not yet purged). Accept both — the important part
-     * is r1 succeeded. */
-    if (r1 == 0 && s1 != 0) OK();
-    else FAIL("r1=%d r2=%d s1=%llu s2=%llu", r1, r2,
-              (unsigned long long)s1, (unsigned long long)s2);
+    } while (r2 == ARBITRO_ERR_BROKER && nowms() - t0 < 5000);
+    if (r1 == 0 && r2 == 0 && s2 > s1 && nowms() - t0 >= 100) OK();
+    else FAIL("r1=%d r2=%d s1=%llu s2=%llu after %llu ms", r1, r2,
+              (unsigned long long)s1, (unsigned long long)s2,
+              (unsigned long long)(nowms() - t0));
     arbitro_client_close(c);
 }
 
@@ -200,11 +199,9 @@ static void test_publish_delayed_arrives_late(void) {
     const char *subj = arb_scoped(n, "a");
     uint64_t t_pub = nowms();
     arbitro_publish_delayed(c, sid, (const uint8_t*)subj, arb_slen(subj),
-                            (const uint8_t*)"x", 1, 500);
-    arbitro_client_flush(c);
-    uint64_t t0 = nowms();
-    while (hits < 1 && nowms() - t0 < 3000) arbitro_client_poll(c, 100);
-    if (hits >= 1 && first_deliver_ms >= t_pub + 450) OK();
+                            (const uint8_t*)"x", 1, 200);
+    arb_expect(c, &hits, 1);
+    if (hits == 1 && first_deliver_ms >= t_pub + 190) OK();
     else FAIL("hits=%d delta=%lld", hits,
               (long long)(first_deliver_ms - t_pub));
     arbitro_client_close(c);
@@ -243,7 +240,7 @@ static void test_publish_delayed_large_ms(void) {
     arbitro_stream_cfg_t scfg = {0}; arbitro_consumer_cfg_t ccfg = {0};
     uint32_t sid, cid;
     char n[64]; mk_stream_name(n, sizeof(n), "dg");
-    T("10.1.8 publish_delayed large ms — no delivery in 1s");
+    T("10.1.8 publish_delayed large ms — not delivered yet");
     scfg.subject_filter = arb_slice(n);
     arbitro_stream_upsert(c, n, &scfg, &sid);
     ccfg.name = "dg_c"; ccfg.filter = arb_slice(n); ccfg.ack_policy = ARBITRO_ACK_EXPLICIT;
@@ -254,10 +251,10 @@ static void test_publish_delayed_large_ms(void) {
     const char *subj = arb_scoped(n, "a");
     arbitro_publish_delayed(c, sid, (const uint8_t*)subj, arb_slen(subj),
                             (const uint8_t*)"x", 1, 10000);
-    arbitro_client_flush(c);
-    uint64_t t0 = nowms();
-    while (nowms() - t0 < 1000) arbitro_client_poll(c, 100);
-    if (hits == 0) OK(); else FAIL("hits=%d (expected 0)", hits);
+    uint64_t now_seq = 0;
+    pub(c, sid, n, "a", "y", &now_seq);
+    arb_expect(c, &hits, 1);
+    if (hits == 1) OK(); else FAIL("hits=%d (expected only the one without a delay)", hits);
     arbitro_client_close(c);
 }
 
@@ -375,8 +372,11 @@ static void test_publish_batch_mixed_dedup(void) {
     e[3].payload = (const uint8_t*)"w"; e[3].payload_len = 1;
     uint64_t fseq = 0;
     int rc = arbitro_publish_batch(c, sid, e, 4, &fseq);
-    if (rc == 0 && fseq > 0) OK();
-    else FAIL("rc=%d fseq=%llu", rc, (unsigned long long)fseq);
+    uint64_t purged = 0;
+    arbitro_stream_purge(c, n, &purged);
+    if (rc == 0 && fseq > 0 && purged == 4) OK();
+    else FAIL("rc=%d fseq=%llu, %llu of 4 were there", rc,
+              (unsigned long long)fseq, (unsigned long long)purged);
     arbitro_client_close(c);
 }
 
@@ -417,8 +417,7 @@ static void test_publish_max_subject_len(void) {
     memcpy(subj, n, plen);
     subj[plen] = '.';
     memset(subj + plen + 1, 'a', sizeof(subj) - plen - 1);
-    int rc = arbitro_publish(c, sid, subj, 255, (const uint8_t*)"x", 1);
-    arbitro_client_flush(c);
+    int rc = arbitro_publish_sync(c, sid, subj, 255, (const uint8_t*)"x", 1, NULL);
     if (rc == 0) OK(); else FAIL("rc=%d", rc);
     arbitro_client_close(c);
 }

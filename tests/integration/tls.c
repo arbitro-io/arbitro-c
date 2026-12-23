@@ -6,7 +6,7 @@
 
 int main(void) {
     printf("tls: not built with ARBITRO_TLS, nothing to test\n");
-    return 0;
+    return 77;
 }
 
 #else

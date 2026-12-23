@@ -749,6 +749,20 @@ ARB_TEST(test_batch_rejects_data_len_overflowing_u32) {
     ARB_PASS();
 }
 
+ARB_TEST(test_batch_without_entries_is_no_error) {
+    uint8_t body[4] = {0};
+    int called = 0;
+    arbitro_client_t *c = arb__test_make_client();
+    if (!c) { ARB_ASSERT(0); }
+    arb__test_add_sub(c, 0, arb__test_never_called, &called);
+
+    ARB_ASSERT_EQ(arb__dispatch_batch_body(c, body, sizeof(body)), ARBITRO_OK);
+    ARB_ASSERT_EQ(called, 0);
+
+    arb__test_free_client(c);
+    ARB_PASS();
+}
+
 ARB_TEST(test_batch_accepts_well_formed_entry) {
     uint8_t body[128];
     int called = 0;

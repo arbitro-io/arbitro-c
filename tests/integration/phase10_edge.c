@@ -12,11 +12,10 @@
 #include "arbitro/arbitro.h"
 #include "test_addr.h"
 
-static int total = 0, pass = 0, fail = 0, skipped = 0;
+static int total = 0, pass = 0, fail = 0;
 #define T(name) do { total++; printf("[%d] %s ... ", total, name); fflush(stdout); } while(0)
 #define OK() do { pass++; printf("PASS\n"); } while(0)
 #define FAIL(fmt, ...) do { fail++; printf("FAIL — " fmt "\n", ##__VA_ARGS__); } while(0)
-#define SKIP(reason) do { skipped++; printf("SKIP — %s\n", reason); } while(0)
 
 static uint64_t nowms(void) {
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -157,10 +156,12 @@ static void test_null_output_params(void) {
     scfg.subject_filter = arb_slice(n);
     int rc1 = arbitro_stream_upsert(c, n, &scfg, NULL);
     const char *subj = arb_scoped(n, "a");
-    int rc2 = arbitro_publish_sync(c, 0, (const uint8_t*)subj, arb_slen(subj),
+    uint32_t sid = 0;
+    arbitro_resolve_stream_id(c, n, &sid);
+    int rc2 = arbitro_publish_sync(c, sid, (const uint8_t*)subj, arb_slen(subj),
                                     (const uint8_t*)"x", 1, NULL);
-    (void)rc1; (void)rc2;
-    OK();
+    if (rc1 == ARBITRO_OK && rc2 == ARBITRO_OK) OK();
+    else FAIL("upsert rc=%d publish_sync rc=%d", rc1, rc2);
     arbitro_client_close(c);
 }
 
@@ -228,24 +229,10 @@ static void test_client_stop_from_callback(void) {
     arbitro_subscribe(c, sid, cid, stop_cb, c);
     pthread_t th;
     pthread_create(&th, NULL, run_thread, c);
-    uint64_t t0 = nowms();
-    while (nowms() - t0 < 3000) {
-        usleep(50000);
-        if (stop_cb_hits > 0) {
-            usleep(300000);
-            break;
-        }
-    }
     pthread_join(th, NULL);
     if (stop_cb_hits >= 1) OK();
     else FAIL("hits=%d (callback never fired)", stop_cb_hits);
     arbitro_client_close(c);
-}
-
-/* ─ 10.8.7 fetch_pull_mode ──────────────────────────────────────────── */
-static void test_arbitro_client_fetch_pull_mode(void) {
-    T("10.8.7 fetch_pull_mode");
-    SKIP("no arbitro_fetch API in header — pull mode not exposed");
 }
 
 /* ─ 10.9.6 replyto_bad_magic ────────────────────────────────────────── */
@@ -280,12 +267,6 @@ static void test_replyto_empty(void) {
     arbitro_client_close(c);
 }
 
-/* ─ 10.9.8 svc_dispatch_non_numeric_corr ────────────────────────────── */
-static void test_svc_dispatch_non_numeric_corr(void) {
-    T("10.9.8 svc_dispatch_non_numeric_corr");
-    SKIP("no low-level frame injection API exposed for reply subject spoofing");
-}
-
 /* ─ 10.9.9 stream_name_too_long_rejected ────────────────────────────── */
 static void test_stream_name_too_long_rejected(void) {
     T("10.9.9 stream_name_too_long_rejected");
@@ -302,9 +283,6 @@ static void test_stream_name_too_long_rejected(void) {
     arbitro_client_close(c);
 }
 
-/* ─ SKIPPED (mock-only) ─────────────────────────────────────────────── */
-static void skip_mock(const char *label) { T(label); SKIP("requires mock broker"); }
-
 int main(void) {
     printf("=== Phase 10 edge coverage (10.8 + 10.9) ===\n");
     test_double_close_safe();
@@ -313,19 +291,10 @@ int main(void) {
     test_null_output_params();
     test_rapid_connect_close_loop();
     test_client_stop_from_callback();
-    test_arbitro_client_fetch_pull_mode();
-
-    skip_mock("10.9.1 broker_sends_unknown_action");
-    skip_mock("10.9.2 broker_sends_truncated_frame");
-    skip_mock("10.9.3 broker_sends_oversized_msg_len");
-    skip_mock("10.9.4 repbatch_entry_size_overflow");
-    skip_mock("10.9.5 repbatch_count_zero");
     test_replyto_bad_magic();
     test_replyto_empty();
-    test_svc_dispatch_non_numeric_corr();
     test_stream_name_too_long_rejected();
 
-    printf("=== %d/%d passed (%d failed, %d skipped) ===\n",
-           pass, total, fail, skipped);
+    printf("=== %d/%d passed (%d failed) ===\n", pass, total, fail);
     return fail ? 1 : 0;
 }

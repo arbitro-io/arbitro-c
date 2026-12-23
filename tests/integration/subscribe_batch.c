@@ -44,7 +44,6 @@ static void test_batch_splits_identically(void) {
     arbitro_sub_entry_t entries[3];
     arbitro_sub_result_t results[3];
     int rc, i;
-    uint64_t t0;
 
     snprintf(sname, sizeof(sname), "cbatch_%llu", (unsigned long long)nowms());
     T("test_batch_splits_identically");
@@ -109,8 +108,7 @@ static void test_batch_splits_identically(void) {
                              (const uint8_t *)"x", 1, NULL);
     }
 
-    t0 = nowms();
-    while (nowms() - t0 < 2000) arbitro_client_poll(c, 100);
+    arb_expect(c, &n_all, 6);
 
     if (n_orders == 3 && n_pay == 2 && n_all == 6) OK();
     else FAIL("orders=%d (want 3) pay=%d (want 2) all=%d (want 6)", n_orders, n_pay, n_all);
