@@ -39,10 +39,35 @@ extern "C" {
    queued. Poll (or flush) and make the same call again. */
 #define ARBITRO_ERR_WOULDBLOCK -15
 
+/* Why the broker refused: see arbitro_client_errcode. */
+#define ARBITRO_ERRCODE_UNKNOWN_ACTION              0x0001
+#define ARBITRO_ERRCODE_BUFFER_TOO_SHORT            0x0002
+#define ARBITRO_ERRCODE_INVALID_LENGTH              0x0003
+#define ARBITRO_ERRCODE_INVALID_ENTRY_COUNT         0x0004
+#define ARBITRO_ERRCODE_AUTH_REQUIRED               0x0101
+#define ARBITRO_ERRCODE_AUTH_FAILED                 0x0102
+#define ARBITRO_ERRCODE_PERMISSION_DENIED           0x0103
+#define ARBITRO_ERRCODE_STREAM_NOT_FOUND            0x0201
+#define ARBITRO_ERRCODE_STREAM_ALREADY_EXISTS       0x0202
+#define ARBITRO_ERRCODE_STREAM_FULL                 0x0203
+#define ARBITRO_ERRCODE_IDEMPOTENCY_DUPLICATE       0x0206
+#define ARBITRO_ERRCODE_INVALID_STREAM_FILTER       0x0207
+#define ARBITRO_ERRCODE_STREAM_FILTER_CONFLICT      0x0208
+#define ARBITRO_ERRCODE_CONSUMER_NOT_FOUND          0x0301
+#define ARBITRO_ERRCODE_CONSUMER_ALREADY_EXISTS     0x0302
+#define ARBITRO_ERRCODE_INVALID_CONSUMER_CONFIG     0x0304
+#define ARBITRO_ERRCODE_INVALID_CONSUMER_FILTER     0x0305
+#define ARBITRO_ERRCODE_INVALID_SUBSCRIPTION_FILTER 0x0306
+#define ARBITRO_ERRCODE_SERVER_SHUTTING_DOWN        0x0501
+#define ARBITRO_ERRCODE_INTERNAL_ERROR              0x0502
+#define ARBITRO_ERRCODE_UNIMPLEMENTED               0x0503
+#define ARBITRO_ERRCODE_INVALID_SCHEDULE            0x0601
+
 #define ARBITRO_ACK_NONE      0
 #define ARBITRO_ACK_EXPLICIT  1
 
 const char *arbitro_err_str(int code);
+const char *arbitro_errcode_str(uint16_t errcode);
 
 typedef struct arbitro_client arbitro_client_t;
 
@@ -103,6 +128,10 @@ int  arbitro_client_connect(const char *host, uint16_t port,
    that the last publishes and acks may not have arrived. */
 int  arbitro_client_close(arbitro_client_t *c);
 int  arbitro_client_is_connected(const arbitro_client_t *c);
+/* What the broker refused last with, an ARBITRO_ERRCODE_*: after a call that
+   returned ARBITRO_ERR_BROKER, after metrics.publish_errors went up, or when
+   the broker hung up. 0: nothing was refused. */
+uint16_t arbitro_client_errcode(const arbitro_client_t *c);
 
 /* A client has no thread: it sends, receives, reconnects and runs the callbacks
    inside these two, and inside the calls that wait for the broker. Use it from
@@ -310,6 +339,8 @@ typedef struct {
 int  arbitro_stream_create(arbitro_client_t *c, const char *name,
                            const arbitro_stream_cfg_t *cfg,
                            uint32_t *out_stream_id);
+/* The messages go with it. No broker can keep them, so `keep_data` has to be 0:
+   anything else is ARBITRO_ERR_ARG and deletes nothing. */
 int  arbitro_stream_delete(arbitro_client_t *c, const char *name, int keep_data);
 int  arbitro_stream_purge(arbitro_client_t *c, const char *name,
                           uint64_t *out_purged);
@@ -382,6 +413,9 @@ int  arbitro_client_set_nonblock(arbitro_client_t *c, int enable);
    bring many messages. It changes with every reconnect, and is -1 while there
    is no connection. */
 int  arbitro_client_fd(const arbitro_client_t *c);
+/* The same as create, which takes what is there and gives it this
+   configuration. Whether it was new: ask arbitro_stream_exists or
+   arbitro_consumer_exists before. Any refusal is an error. */
 int  arbitro_stream_upsert(arbitro_client_t *c, const char *name,
                            const arbitro_stream_cfg_t *cfg,
                            uint32_t *out_stream_id);
@@ -399,6 +433,8 @@ typedef struct {
     uint32_t consumer_id;
 } arbitro_consumer_info_t;
 
+/* The lists hold at most `cap`; `out` may be NULL to count. The two `exists`
+   return 1, 0, or an error when the broker did not say. */
 int  arbitro_stream_info(arbitro_client_t *c, const char *name,
                          arbitro_stream_info_t *out);
 int  arbitro_stream_list(arbitro_client_t *c, arbitro_stream_info_t *out,
@@ -428,6 +464,9 @@ int  arbitro_publish_with_headers_sync(arbitro_client_t *c, uint32_t stream_id,
                                        const arbitro_header_t *headers, size_t header_count,
                                        const uint8_t *payload, uint32_t payload_len,
                                        uint64_t *out_seq);
+/* 7 days. A longer delay is ARBITRO_ERR_ARG. */
+#define ARBITRO_MAX_DELAY_MS 604800000u
+
 int  arbitro_publish_delayed(arbitro_client_t *c, uint32_t stream_id,
                              const uint8_t *subject, uint16_t subject_len,
                              const uint8_t *payload, uint32_t payload_len,
@@ -436,6 +475,18 @@ int  arbitro_publish_delayed_sync(arbitro_client_t *c, uint32_t stream_id,
                                   const uint8_t *subject, uint16_t subject_len,
                                   const uint8_t *payload, uint32_t payload_len,
                                   uint64_t delay_ms, uint64_t *out_seq);
+/* Two with the same id within the idempotency window of the stream are stored
+   once, when they are due. */
+int  arbitro_publish_delayed_with_id(arbitro_client_t *c, uint32_t stream_id,
+                                     const uint8_t *subject, uint16_t subject_len,
+                                     const uint8_t *msg_id, uint16_t msg_id_len,
+                                     const uint8_t *payload, uint32_t payload_len,
+                                     uint64_t delay_ms);
+int  arbitro_publish_delayed_sync_with_id(arbitro_client_t *c, uint32_t stream_id,
+                                          const uint8_t *subject, uint16_t subject_len,
+                                          const uint8_t *msg_id, uint16_t msg_id_len,
+                                          const uint8_t *payload, uint32_t payload_len,
+                                          uint64_t delay_ms, uint64_t *out_seq);
 
 int  arbitro_request(arbitro_client_t *c, const char *service,
                      const char *method,

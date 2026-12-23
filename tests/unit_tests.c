@@ -308,6 +308,8 @@ ARB_TEST(test_err_str) {
     ARB_ASSERT(strcmp(arbitro_err_str(ARBITRO_OK), "ok") == 0);
     ARB_ASSERT(strcmp(arbitro_err_str(ARBITRO_ERR_TIMEOUT), "timeout") == 0);
     ARB_ASSERT(strcmp(arbitro_err_str(-99), "unknown error") == 0);
+    ARB_ASSERT(strcmp(arbitro_errcode_str(ARBITRO_ERRCODE_INVALID_SCHEDULE), "invalid schedule") == 0);
+    ARB_ASSERT(strcmp(arbitro_errcode_str(0x0204), "unknown error code") == 0);
     ARB_PASS();
 }
 

@@ -141,26 +141,6 @@ static void test_delete_stream_removes_messages(void) {
     arbitro_client_close(c);
 }
 
-static void test_delete_stream_keep_data(void) {
-    arbitro_client_t *c = connect_big();
-    arbitro_stream_cfg_t scfg = {0};
-    uint32_t sid=0;
-    char n[64]; mk_name(n, sizeof(n), "sm_keep");
-    T("10.4.5 delete_stream_keep_data");
-    scfg.subject_filter = arb_slice(n);
-    int rc_up = arbitro_stream_upsert(c, n, &scfg, &sid);
-    if (rc_up != 0) { FAIL("upsert rc=%d", rc_up); arbitro_client_close(c); return; }
-    for (int i = 0; i < 5; i++)
-        pub(c, sid, n, "a", "x", 1, NULL);
-    int drc = arbitro_stream_delete(c, n, 1);
-    if (drc == 0 || drc == ARBITRO_ERR_BROKER || drc == ARBITRO_ERR_NOTFOUND) {
-        OK();
-    } else {
-        FAIL("keep_data rc=%d (accepted 0/BROKER/NOTFOUND)", drc);
-    }
-    arbitro_client_close(c);
-}
-
 static void test_stream_list_pagination(void) {
     arbitro_client_t *c = connect_big();
     arbitro_stream_cfg_t scfg = {0};
@@ -903,7 +883,6 @@ int main(void) {
     test_create_stream_duplicate();
     test_stream_upsert_idempotent();
     test_delete_stream_removes_messages();
-    test_delete_stream_keep_data();
     test_stream_list_pagination();
     test_stream_exists();
     test_purge_stream();

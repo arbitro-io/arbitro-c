@@ -68,8 +68,6 @@
 #define ARB_MAX_BODY        (256u << 20)
 /* The broker refuses a longer one with a disconnect that does not say why. */
 #define ARB_MAX_AUTH_TOKEN  4096
-#define ARB_ERRCODE_AUTH_REQUIRED 0x0101
-#define ARB_ERRCODE_AUTH_FAILED   0x0102
 
 #define ARB_ACT_HELLO           0x0001
 #define ARB_ACT_AUTH            0x0002
@@ -251,6 +249,34 @@ const char *arbitro_err_str(int code) {
     case ARBITRO_ERR_AUTH:      return "authentication rejected by broker";
     case ARBITRO_ERR_WOULDBLOCK: return "send buffer full, retry";
     default:                    return "unknown error";
+    }
+}
+
+const char *arbitro_errcode_str(uint16_t errcode) {
+    switch (errcode) {
+    case ARBITRO_ERRCODE_UNKNOWN_ACTION:          return "unknown action";
+    case ARBITRO_ERRCODE_BUFFER_TOO_SHORT:        return "frame too short";
+    case ARBITRO_ERRCODE_INVALID_LENGTH:          return "invalid length";
+    case ARBITRO_ERRCODE_INVALID_ENTRY_COUNT:     return "invalid entry count";
+    case ARBITRO_ERRCODE_AUTH_REQUIRED:           return "authentication required";
+    case ARBITRO_ERRCODE_AUTH_FAILED:             return "authentication failed";
+    case ARBITRO_ERRCODE_PERMISSION_DENIED:       return "permission denied";
+    case ARBITRO_ERRCODE_STREAM_NOT_FOUND:        return "stream not found";
+    case ARBITRO_ERRCODE_STREAM_ALREADY_EXISTS:   return "another stream has this id";
+    case ARBITRO_ERRCODE_STREAM_FULL:             return "stream full";
+    case ARBITRO_ERRCODE_IDEMPOTENCY_DUPLICATE:   return "message id seen before";
+    case ARBITRO_ERRCODE_INVALID_STREAM_FILTER:   return "invalid stream filter";
+    case ARBITRO_ERRCODE_STREAM_FILTER_CONFLICT:  return "stream filter overlaps with another stream";
+    case ARBITRO_ERRCODE_CONSUMER_NOT_FOUND:      return "consumer not found";
+    case ARBITRO_ERRCODE_CONSUMER_ALREADY_EXISTS: return "no room for another consumer";
+    case ARBITRO_ERRCODE_INVALID_CONSUMER_CONFIG: return "invalid consumer configuration";
+    case ARBITRO_ERRCODE_INVALID_CONSUMER_FILTER: return "invalid consumer filter";
+    case ARBITRO_ERRCODE_INVALID_SUBSCRIPTION_FILTER: return "invalid subscription filter";
+    case ARBITRO_ERRCODE_SERVER_SHUTTING_DOWN:    return "server shutting down";
+    case ARBITRO_ERRCODE_INTERNAL_ERROR:          return "internal error";
+    case ARBITRO_ERRCODE_UNIMPLEMENTED:           return "not implemented";
+    case ARBITRO_ERRCODE_INVALID_SCHEDULE:        return "invalid schedule";
+    default:                                      return "unknown error code";
     }
 }
 
@@ -522,6 +548,7 @@ struct arbitro_client {
     int          in_callback;
     int          closed_in_callback;
     int          replay_refused;
+    uint16_t     errcode;
 
     char         host[256];
     uint16_t     port;
@@ -1007,8 +1034,9 @@ static int arb__on_refused(arbitro_client_t *c, uint64_t seq,
                            const uint8_t *body, uint32_t len) {
     uint16_t code = len >= 10 ? arb__get_u16(body + 8) : 0;
     arb_pending_t *p;
+    c->errcode = code;
     /* By code, not by seq: the broker refuses a token before there is a request. */
-    if (code == ARB_ERRCODE_AUTH_FAILED || code == ARB_ERRCODE_AUTH_REQUIRED)
+    if (code == ARBITRO_ERRCODE_AUTH_FAILED || code == ARBITRO_ERRCODE_AUTH_REQUIRED)
         return ARBITRO_ERR_AUTH;
     p = arb__pending_find(c, seq);
     if (!p) {
@@ -1736,7 +1764,7 @@ typedef struct {
     arbitro_sub_result_t *results;
     uint16_t count;
     uint32_t consumer_id;
-    int      refused;
+    uint16_t refused;
     int      fanout;
 } arb_sub_batch_t;
 
@@ -1775,7 +1803,7 @@ static void arb__take_sub_batch(void *ctx, const uint8_t *body, uint32_t len) {
         for (i = 0; i < b->count && code; i++) {
             if (b->results[i].sub_id != id) continue;
             b->results[i].code = (uint16_t)arb__digits(code, end);
-            b->refused = 1;
+            b->refused = b->results[i].code;
         }
     }
     while (fanout && fanout < end && *fanout != ']') {
@@ -1856,8 +1884,11 @@ int arbitro_subscribe_batch(arbitro_client_t *c, uint32_t stream_id,
         if (rc == ARBITRO_ERR_TIMEOUT) arb__sub_give_up(c, consumer_id, opened[n].sub_id);
         else if (rc != ARBITRO_OK || opened[n].code != 0) arb__sub_close(c, opened[n].sub_id);
     }
-    if (rc == ARBITRO_OK && results) memcpy(results, opened, count * sizeof(*results));
-    return rc == ARBITRO_OK && reply.refused ? ARBITRO_ERR_BROKER : rc;
+    if (rc != ARBITRO_OK) return rc;
+    if (results) memcpy(results, opened, count * sizeof(*results));
+    if (!reply.refused) return ARBITRO_OK;
+    c->errcode = reply.refused;
+    return ARBITRO_ERR_BROKER;
 }
 
 /* Never emit an empty group: the broker rejects it. */
@@ -2177,15 +2208,9 @@ int arbitro_stream_create(arbitro_client_t *c, const char *name,
 
 int arbitro_stream_delete(arbitro_client_t *c, const char *name, int keep_data) {
     uint8_t body[1536];
-    arb_json_t j;
-    if (!c || !name || !name[0]) return ARBITRO_ERR_ARG;
-    arb__json_begin(&j, body, sizeof(body));
-    arb__json_field_text(&j, "name", name);
-    if (keep_data) {
-        arb__json_key(&j, "keep_data");
-        arb__json_bool(&j, 1);
-    }
-    return arb__request(c, ARB_ACT_DELETE_STREAM, body, arb__json_end(&j), NULL);
+    if (!c || !name || !name[0] || keep_data) return ARBITRO_ERR_ARG;
+    return arb__request(c, ARB_ACT_DELETE_STREAM, body,
+                        arb__name_body(body, sizeof(body), name), NULL);
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════ */
@@ -2685,26 +2710,13 @@ int arbitro_client_fd(const arbitro_client_t *c) {
 int arbitro_stream_upsert(arbitro_client_t *c, const char *name,
                           const arbitro_stream_cfg_t *cfg,
                           uint32_t *out_stream_id) {
-    int rc = arbitro_stream_create(c, name, cfg, out_stream_id);
-    if (rc == ARBITRO_ERR_BROKER) {
-        arbitro_stream_info_t info;
-        rc = arbitro_stream_info(c, name, &info);
-        if (rc == ARBITRO_OK && out_stream_id) *out_stream_id = info.stream_id;
-    }
-    return rc;
+    return arbitro_stream_create(c, name, cfg, out_stream_id);
 }
 
 int arbitro_consumer_upsert(arbitro_client_t *c, const char *stream,
                             const arbitro_consumer_cfg_t *cfg,
                             uint32_t *out_consumer_id) {
-    int rc = arbitro_consumer_create(c, stream, cfg, out_consumer_id);
-    if (rc == ARBITRO_ERR_BROKER) {
-        arbitro_consumer_info_t info;
-        rc = arbitro_consumer_info(c, stream, cfg->name, &info);
-        if (rc == ARBITRO_OK && out_consumer_id)
-            *out_consumer_id = info.consumer_id;
-    }
-    return rc;
+    return arbitro_consumer_create(c, stream, cfg, out_consumer_id);
 }
 
 /* The id comes from the name, so it is the same for ever. */
@@ -2757,46 +2769,73 @@ int arbitro_stream_info(arbitro_client_t *c, const char *name,
 typedef struct {
     arbitro_stream_info_t   *streams;
     arbitro_consumer_info_t *consumers;
-    size_t   cap;
     size_t   count;
+    uint32_t limit;
     uint32_t page;
+    int      rc;
 } arb_list_t;
 
-static void arb__take_streams(void *ctx, const uint8_t *body, uint32_t len) {
-    arb_list_t *l = (arb_list_t *)ctx;
+/* `[id u32][name_len u16][name]` each */
+static uint32_t arb__take_stream(arb_list_t *l, const uint8_t *e, uint32_t len) {
+    if (len < 6 || len - 6 < arb__get_u16(e + 4)) return 0;
+    if (l->streams) l->streams[l->count].stream_id = arb__get_u32(e);
+    return 6u + arb__get_u16(e + 4);
+}
+
+/* `[id u32][stream u32][queue u32][paused u8]` each */
+static uint32_t arb__take_consumer(arb_list_t *l, const uint8_t *e, uint32_t len) {
+    if (len < 13) return 0;
+    if (l->consumers) l->consumers[l->count].consumer_id = arb__get_u32(e);
+    return 13;
+}
+
+static void arb__take_page(arb_list_t *l, const uint8_t *body, uint32_t len,
+                           uint32_t (*take)(arb_list_t *, const uint8_t *, uint32_t)) {
     uint32_t i, off = 4;
     l->page = len >= 4 ? arb__get_u32(body) : 0;
-    for (i = 0; i < l->page && l->count < l->cap && len - off >= 6; i++) {
-        uint16_t name_len = arb__get_u16(body + off + 4);
-        if (l->streams) l->streams[l->count].stream_id = arb__get_u32(body + off);
-        l->count++;
-        if (len - off - 6 < name_len) break;
-        off += 6u + name_len;
+    l->rc = len >= 4 && l->page <= l->limit ? ARBITRO_OK : ARBITRO_ERR_PROTOCOL;
+    for (i = 0; i < l->page && l->rc == ARBITRO_OK; i++) {
+        uint32_t n = take(l, body + off, len - off);
+        if (n == 0) l->rc = ARBITRO_ERR_PROTOCOL;
+        else l->count++;
+        off += n;
     }
+}
+
+static void arb__take_streams(void *ctx, const uint8_t *body, uint32_t len) {
+    arb__take_page((arb_list_t *)ctx, body, len, arb__take_stream);
+}
+
+static void arb__take_consumers(void *ctx, const uint8_t *body, uint32_t len) {
+    arb__take_page((arb_list_t *)ctx, body, len, arb__take_consumer);
+}
+
+/* Page by page, until one is not full. */
+static int arb__list(arbitro_client_t *c, uint16_t action, uint32_t stream_id,
+                     arb_take_fn take, arb_list_t *l, size_t cap, size_t *out_n) {
+    int rc = ARBITRO_OK;
+    while (rc == ARBITRO_OK && l->page == l->limit && l->count < cap) {
+        uint8_t body[96];
+        arb_json_t j;
+        l->limit = cap - l->count < ARB_LIST_PAGE ? (uint32_t)(cap - l->count) : ARB_LIST_PAGE;
+        arb__json_begin(&j, body, sizeof(body));
+        if (stream_id) arb__json_field_u32(&j, "stream_id", stream_id);
+        arb__json_field_u32(&j, "offset", (uint32_t)l->count);
+        arb__json_field_u32(&j, "limit", l->limit);
+        rc = arb__request_take(c, action, body, arb__json_end(&j), take, l, NULL);
+        if (rc == ARBITRO_OK) rc = l->rc;
+    }
+    if (out_n) *out_n = l->count;
+    return arb__told(rc);
 }
 
 int arbitro_stream_list(arbitro_client_t *c, arbitro_stream_info_t *out,
                         size_t cap, size_t *out_n) {
     arb_list_t l;
-    uint32_t offset = 0;
-    int rc = ARBITRO_OK;
     if (!c) return ARBITRO_ERR_ARG;
     memset(&l, 0, sizeof(l));
     l.streams = out;
-    l.cap = cap;
-    while (l.count < cap) {
-        uint8_t body[64];
-        arb_json_t j;
-        arb__json_begin(&j, body, sizeof(body));
-        arb__json_field_u32(&j, "offset", offset);
-        arb__json_field_u32(&j, "limit", ARB_LIST_PAGE);
-        rc = arb__request_take(c, ARB_ACT_LIST_STREAMS, body, arb__json_end(&j),
-                               arb__take_streams, &l, NULL);
-        if (rc != ARBITRO_OK || l.page < ARB_LIST_PAGE) break;
-        offset += l.page;
-    }
-    if (out_n) *out_n = l.count;
-    return arb__told(rc);
+    return arb__list(c, ARB_ACT_LIST_STREAMS, 0, arb__take_streams, &l, cap, out_n);
 }
 
 int arbitro_consumer_info(arbitro_client_t *c, const char *stream,
@@ -2819,22 +2858,9 @@ int arbitro_consumer_info(arbitro_client_t *c, const char *stream,
     return rc;
 }
 
-static void arb__take_consumers(void *ctx, const uint8_t *body, uint32_t len) {
-    arb_list_t *l = (arb_list_t *)ctx;
-    uint32_t i, off = 4;
-    l->page = len >= 4 ? arb__get_u32(body) : 0;
-    for (i = 0; i < l->page && l->count < l->cap; i++, off += 4) {
-        if (len < off + 4) break;
-        if (l->consumers) l->consumers[l->count].consumer_id = arb__get_u32(body + off);
-        l->count++;
-    }
-}
-
 int arbitro_consumer_list(arbitro_client_t *c, const char *stream,
                           arbitro_consumer_info_t *out, size_t cap,
                           size_t *out_n) {
-    uint8_t body[96];
-    arb_json_t j;
     arb_list_t l;
     uint32_t stream_id;
     int rc;
@@ -2844,31 +2870,24 @@ int arbitro_consumer_list(arbitro_client_t *c, const char *stream,
     if (rc != ARBITRO_OK) return rc;
     memset(&l, 0, sizeof(l));
     l.consumers = out;
-    l.cap = cap;
-    arb__json_begin(&j, body, sizeof(body));
-    arb__json_field_u32(&j, "stream_id", stream_id);
-    arb__json_field_u32(&j, "offset", 0);
-    arb__json_field_u32(&j, "limit", ARB_LIST_PAGE);
-    rc = arb__request_take(c, ARB_ACT_LIST_CONSUMERS, body, arb__json_end(&j),
-                           arb__take_consumers, &l, NULL);
-    if (out_n) *out_n = l.count;
-    return arb__told(rc);
+    return arb__list(c, ARB_ACT_LIST_CONSUMERS, stream_id, arb__take_consumers, &l, cap, out_n);
+}
+
+/* Any other refusal does not say whether it is there. */
+static int arb__is_there(const arbitro_client_t *c, int rc) {
+    if (rc == ARBITRO_OK) return 1;
+    if (rc == ARBITRO_ERR_BROKER && (c->errcode == ARBITRO_ERRCODE_STREAM_NOT_FOUND ||
+                                     c->errcode == ARBITRO_ERRCODE_CONSUMER_NOT_FOUND))
+        return 0;
+    return rc;
 }
 
 int arbitro_stream_exists(arbitro_client_t *c, const char *name) {
-    arbitro_stream_info_t info;
-    int rc = arbitro_stream_info(c, name, &info);
-    if (rc == ARBITRO_OK) return 1;
-    if (rc == ARBITRO_ERR_BROKER) return 0;
-    return rc;
+    return arb__is_there(c, arbitro_stream_info(c, name, NULL));
 }
 
 int arbitro_consumer_exists(arbitro_client_t *c, const char *stream, const char *consumer) {
-    arbitro_consumer_info_t info;
-    int rc = arbitro_consumer_info(c, stream, consumer, &info);
-    if (rc == ARBITRO_OK) return 1;
-    if (rc == ARBITRO_ERR_BROKER) return 0;
-    return rc;
+    return arb__is_there(c, arbitro_consumer_info(c, stream, consumer, NULL));
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════ */
@@ -2974,45 +2993,71 @@ int arbitro_publish_with_headers_sync(arbitro_client_t *c, uint32_t stream_id,
 
 static void arb__delayed_body(uint8_t *body, uint32_t stream_id,
                               const uint8_t *subject, uint16_t subject_len,
+                              const uint8_t *msg_id, uint16_t msg_id_len,
                               const uint8_t *payload, uint32_t payload_len,
                               uint64_t delay_ms) {
     arb__put_u32(body, stream_id);
     arb__put_u16(body + 4, subject_len);
-    arb__put_u16(body + 6, 0);
+    arb__put_u16(body + 6, msg_id_len);
     arb__put_u64(body + 8, delay_ms);
-    memcpy(body + 16, subject, subject_len);
-    if (payload_len > 0) memcpy(body + 16 + subject_len, payload, payload_len);
+    body += 16;
+    memcpy(body, subject, subject_len);
+    body += subject_len;
+    if (msg_id_len > 0) memcpy(body, msg_id, msg_id_len);
+    if (payload_len > 0) memcpy(body + msg_id_len, payload, payload_len);
+}
+
+int arbitro_publish_delayed_with_id(arbitro_client_t *c, uint32_t stream_id,
+                                    const uint8_t *subject, uint16_t subject_len,
+                                    const uint8_t *msg_id, uint16_t msg_id_len,
+                                    const uint8_t *payload, uint32_t payload_len,
+                                    uint64_t delay_ms) {
+    uint8_t *body;
+    int rc;
+    if (arb__bad_publish(c, subject, subject_len, msg_id, msg_id_len, payload, payload_len) ||
+        delay_ms > ARBITRO_MAX_DELAY_MS)
+        return ARBITRO_ERR_ARG;
+    rc = arb__send_publish(c, ARB_ACT_PUBLISH_DELAYED, 0,
+                           16 + (uint64_t)subject_len + msg_id_len + payload_len, &body);
+    if (rc == ARBITRO_OK)
+        arb__delayed_body(body, stream_id, subject, subject_len, msg_id, msg_id_len,
+                          payload, payload_len, delay_ms);
+    return rc;
+}
+
+int arbitro_publish_delayed_sync_with_id(arbitro_client_t *c, uint32_t stream_id,
+                                         const uint8_t *subject, uint16_t subject_len,
+                                         const uint8_t *msg_id, uint16_t msg_id_len,
+                                         const uint8_t *payload, uint32_t payload_len,
+                                         uint64_t delay_ms, uint64_t *out_seq) {
+    arb_pending_t *p;
+    uint8_t *body;
+    int rc;
+    if (arb__bad_publish(c, subject, subject_len, msg_id, msg_id_len, payload, payload_len) ||
+        delay_ms > ARBITRO_MAX_DELAY_MS)
+        return ARBITRO_ERR_ARG;
+    rc = arb__ask_publish(c, ARB_ACT_PUBLISH_DELAYED, 0,
+                          16 + (uint64_t)subject_len + msg_id_len + payload_len, &p, &body);
+    if (rc != ARBITRO_OK) return rc;
+    arb__delayed_body(body, stream_id, subject, subject_len, msg_id, msg_id_len,
+                      payload, payload_len, delay_ms);
+    return arb__answer_publish(c, p, out_seq);
 }
 
 int arbitro_publish_delayed(arbitro_client_t *c, uint32_t stream_id,
                             const uint8_t *subject, uint16_t subject_len,
                             const uint8_t *payload, uint32_t payload_len,
                             uint64_t delay_ms) {
-    uint8_t *body;
-    int rc;
-    if (arb__bad_publish(c, subject, subject_len, NULL, 0, payload, payload_len))
-        return ARBITRO_ERR_ARG;
-    rc = arb__send_publish(c, ARB_ACT_PUBLISH_DELAYED, 0,
-                           16 + (uint64_t)subject_len + payload_len, &body);
-    if (rc == ARBITRO_OK)
-        arb__delayed_body(body, stream_id, subject, subject_len, payload, payload_len, delay_ms);
-    return rc;
+    return arbitro_publish_delayed_with_id(c, stream_id, subject, subject_len, NULL, 0,
+                                           payload, payload_len, delay_ms);
 }
 
 int arbitro_publish_delayed_sync(arbitro_client_t *c, uint32_t stream_id,
                                  const uint8_t *subject, uint16_t subject_len,
                                  const uint8_t *payload, uint32_t payload_len,
                                  uint64_t delay_ms, uint64_t *out_seq) {
-    arb_pending_t *p;
-    uint8_t *body;
-    int rc;
-    if (arb__bad_publish(c, subject, subject_len, NULL, 0, payload, payload_len))
-        return ARBITRO_ERR_ARG;
-    rc = arb__ask_publish(c, ARB_ACT_PUBLISH_DELAYED, 0,
-                          16 + (uint64_t)subject_len + payload_len, &p, &body);
-    if (rc != ARBITRO_OK) return rc;
-    arb__delayed_body(body, stream_id, subject, subject_len, payload, payload_len, delay_ms);
-    return arb__answer_publish(c, p, out_seq);
+    return arbitro_publish_delayed_sync_with_id(c, stream_id, subject, subject_len, NULL, 0,
+                                                payload, payload_len, delay_ms, out_seq);
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════ */
@@ -3765,6 +3810,10 @@ int arbitro_client_close(arbitro_client_t *c) {
 
 int arbitro_client_is_connected(const arbitro_client_t *c) {
     return c ? c->connected : 0;
+}
+
+uint16_t arbitro_client_errcode(const arbitro_client_t *c) {
+    return c ? c->errcode : 0;
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════ */

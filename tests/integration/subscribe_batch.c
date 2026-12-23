@@ -22,9 +22,6 @@ static int total = 0, pass = 0, fail = 0;
 #define OK() do { pass++; printf("PASS\n"); } while(0)
 #define FAIL(fmt, ...) do { fail++; printf("FAIL — " fmt "\n", ##__VA_ARGS__); } while(0)
 
-/* Wire code for a subscription filter that escapes its consumer's slice. */
-#define ERRCODE_INVALID_SUBSCRIPTION_FILTER 0x0306
-
 static uint64_t nowms(void) {
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
@@ -164,9 +161,9 @@ static void test_batch_refuses_one_entry(void) {
 
     if (rc != ARBITRO_ERR_BROKER) {
         FAIL("a filter outside the consumer was accepted: rc=%d", rc);
-    } else if (results[1].code != ERRCODE_INVALID_SUBSCRIPTION_FILTER) {
+    } else if (results[1].code != ARBITRO_ERRCODE_INVALID_SUBSCRIPTION_FILTER) {
         FAIL("entry 1 code=0x%04x, want 0x%04x", results[1].code,
-             ERRCODE_INVALID_SUBSCRIPTION_FILTER);
+             ARBITRO_ERRCODE_INVALID_SUBSCRIPTION_FILTER);
     } else if (results[0].code != 0 || results[2].code != 0) {
         /* Per entry, not all-or-nothing. */
         FAIL("a single bad entry took its peers down: codes %u/%u",
