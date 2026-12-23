@@ -64,15 +64,14 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Build
-        run: make CC=gcc clean all
+        run: |
+          cmake -B build -DARBITRO_TLS=ON -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel
 
-      - name: Build integration tests
-        run: make CC=gcc build/integration
-
-      - name: Run integration tests
+      - name: Run every test program
         env:
           ARBITRO_ADDR: "127.0.0.1:9898"
-        run: ./build/integration
+        run: ctest --test-dir build --output-on-failure --timeout 60
 
   sanitizers:
     name: ASan + UBSan

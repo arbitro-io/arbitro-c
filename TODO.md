@@ -16,7 +16,7 @@ Single-file C99 client for the Arbitro message broker. Two deliverable files: `i
 
 ## Open (2026-12-23)
 
-- [ ] [M] CI runs `unit_tests` and `tests/integration.c` only. The other 16 programs of `ctest` (20 s) never run there — `.github/workflows/ci.yml`
+- [ ] [S] CI runs all 18 programs of `ctest` against the published broker. Those for what the broker fixed on 2026-12-23 fail there until its next image is out
 - [ ] [S] `tests/perf/bench_gates.sh` can not fail: `source bench_baseline.txt` overwrites the measured numbers with the baseline, and it needs a folder that nothing makes
 - [ ] [S] macOS: `src/arbitro.c` defines `_POSIX_C_SOURCE` and not `_DARWIN_C_SOURCE`, which may hide `SO_NOSIGPIPE`; a write to a closed connection could then raise `SIGPIPE`. Not tried, there was no Mac
 - [ ] [S] `arbitro_consumer_create` cuts `max_inflight` over 65,535 to 65,535 without a word; `arbitro_service_create` refuses it
