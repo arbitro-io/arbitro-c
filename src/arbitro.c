@@ -3175,7 +3175,7 @@ static int arb__call_to(arbitro_client_t *c, const char *target, const char *met
 
 static int arb__call_reply_to(const arbitro_service_t *svc, uint64_t corr_id, arb_call_t *call) {
     char subject[128];
-    int n = snprintf(subject, sizeof(subject), "_svc.%s._r.%016llx.%llu", svc->name,
+    int n = snprintf(subject, sizeof(subject), "_svc.%s._re.%016llx.%llu", svc->name,
                      (unsigned long long)svc->instance, (unsigned long long)corr_id);
     if (n < 0 || (size_t)n >= sizeof(subject)) return ARBITRO_ERR_ARG;
     return arb__replyto_encode(call->reply_to, sizeof(call->reply_to), svc->stream_id,
@@ -3292,7 +3292,7 @@ int arbitro_request(arbitro_client_t *c, const char *service,
 /* Service builder                                                            */
 /* ═══════════════════════════════════════════════════════════════════════════ */
 
-/* The number at the end of `_svc.<name>._r.<instance>.<number>`, or 0, which no request has. */
+/* The number at the end of `_svc.<name>._re.<instance>.<number>`, or 0, which no request has. */
 static uint64_t arb__reply_number(const uint8_t *subject, size_t len) {
     const uint8_t *end = subject + len, *s = end;
     uint64_t number = 0;
@@ -3406,13 +3406,13 @@ static int arb__svc_listen(arbitro_service_t *svc, const char *stream,
                                     (const uint8_t *)filter, (uint16_t)strlen(filter), cb, svc);
 }
 
-/* One consumer for all instances, and to each only what is for it. */
+/* Not below `._r.`: each instance of an older client has a consumer there, and they may not nest. */
 static int arb__svc_hear_replies(arbitro_service_t *svc, const char *stream) {
     arbitro_consumer_cfg_t cfg;
     char name[128], all[128], mine[128];
     snprintf(name, sizeof(name), "_svc-%s-reply", svc->name);
-    snprintf(all, sizeof(all), "_svc.%s._r.>", svc->name);
-    snprintf(mine, sizeof(mine), "_svc.%s._r.%016llx.>", svc->name,
+    snprintf(all, sizeof(all), "_svc.%s._re.>", svc->name);
+    snprintf(mine, sizeof(mine), "_svc.%s._re.%016llx.>", svc->name,
              (unsigned long long)svc->instance);
     arb__svc_reply_cfg(&cfg, name, all);
     return arb__svc_listen(svc, stream, &cfg, mine, arb__svc_on_reply);

@@ -291,6 +291,45 @@ static int instances_leave_nothing_behind(void) {
     return 1;
 }
 
+/* The consumer that each instance of a client up to 0.3 has for its replies. */
+static int older_instance(arbitro_client_t *c, const char *name, int number) {
+    arbitro_consumer_cfg_t cfg = {0};
+    char stream[64], consumer[96], filter[96];
+    uint32_t id;
+    int rc;
+    snprintf(stream, sizeof(stream), "_svc-%s", name);
+    snprintf(consumer, sizeof(consumer), "%s-reply-%d", stream, number);
+    snprintf(filter, sizeof(filter), "_svc.%s._r.%d.>", name, number);
+    cfg.name = consumer;
+    cfg.filter = filter;
+    cfg.ack_policy = ARBITRO_ACK_EXPLICIT;
+    cfg.fanout = 1;
+    rc = arbitro_consumer_create(c, stream, &cfg, &id);
+    CHECK(rc == 0, "older instance %d: %s", number, arbitro_err_str(rc));
+    return 1;
+}
+
+/* Whoever upgrades does not have to stop everything first. */
+static int starts_next_to_older_ones(void) {
+    live_t first, l;
+    handler_t h = {"me", 0, 0, NULL};
+    char stream[64], reply[96];
+    if (!start(&first, "sold")) return 0;
+    arbitro_service_destroy(first.svc);
+    first.svc = NULL;
+    snprintf(stream, sizeof(stream), "_svc-%s", first.name);
+    snprintf(reply, sizeof(reply), "%s-reply", stream);
+    CHECK(arbitro_consumer_delete(first.c, stream, reply) == 0, "delete");
+    if (!older_instance(first.c, first.name, 1)) return 0;
+    if (!join(&l, first.name)) return 0;
+    if (!older_instance(first.c, first.name, 2)) return 0;
+    arbitro_service_handle(l.svc, "who", on_call, &h);
+    if (!hears(&l, "who", "me")) return 0;
+    arbitro_client_close(first.c);
+    end(&l);
+    return 1;
+}
+
 static int clients_that_ask_leave_nothing_behind(void) {
     live_t l;
     size_t before = 0, after = 0;
@@ -481,7 +520,7 @@ static int reply_addresses_are_unique(void) {
         if (child == 0) ask_in_another_process(p[1]);
         CHECK(read(p[0], at[i], sizeof(at[i])) == (ssize_t)sizeof(at[i]), "child %d", i);
         waitpid(child, NULL, 0);
-        CHECK(strncmp(at[i], "_svc.caller._r.", 15) == 0, "%s", at[i]);
+        CHECK(strncmp(at[i], "_svc.caller._re.", 16) == 0, "%s", at[i]);
     }
     CHECK(strcmp(at[0], at[1]) != 0, "both wait at %s", at[0]);
     return 1;
@@ -572,6 +611,7 @@ int main(void) {
     fb_run("a reply larger than its buffer is a failure", 5, a_reply_larger_than_its_buffer_is_a_failure);
     fb_run("a reply that does not fit is told", 5, a_reply_that_does_not_fit_is_told);
     fb_run("instances that come and go leave nothing behind", 10, instances_leave_nothing_behind);
+    fb_run("a new version starts next to an older one", 5, starts_next_to_older_ones);
     fb_run("clients that ask leave nothing behind", 5, clients_that_ask_leave_nothing_behind);
     fb_run("one ends and the other goes on", 10, one_ends_and_the_other_goes_on);
     fb_run("another instance takes over at once", 5, another_instance_takes_over);

@@ -104,16 +104,20 @@ static void relay(SSL *ssl, int client, int broker) {
     }
 }
 
+/* The client has to wait in the middle of a record. With less, Linux drops packets for seconds. */
+static void little_room(int fd) {
+    int room = 64 << 10;
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &room, sizeof(room));
+}
+
 static void relay_script(fake_broker_t *front) {
     relay_t *r = (relay_t *)front->arg;
     SSL_CTX *ctx = self_signed();
     SSL *ssl = SSL_new(ctx);
     struct sockaddr_in a;
-    int client = accept(front->listener, NULL, NULL), small = 4096;
+    int client = accept(front->listener, NULL, NULL);
     int broker = socket(AF_INET, SOCK_STREAM, 0);
-    /* Little room on the way: the client has to wait in the middle of a record. */
-    setsockopt(client, SOL_SOCKET, SO_RCVBUF, &small, sizeof(small));
-    setsockopt(broker, SOL_SOCKET, SO_SNDBUF, &small, sizeof(small));
+    little_room(client);
     SSL_set_fd(ssl, client);
     if (SSL_accept(ssl) == 1) {
         memset(&a, 0, sizeof(a));
@@ -178,9 +182,9 @@ typedef struct { uint64_t acks, sum, publishes; } got_t;
 static void deliver_many(fake_broker_t *b) {
     got_t *g = (got_t *)b->arg;
     fb_frame_t f = {0};
-    int fd = fb_accept(b), i, small = 4096;
+    int fd = fb_accept(b), i;
     uint32_t sub = fb_take_subscribe(fd, &f, 0);
-    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &small, sizeof(small));
+    little_room(fd);
     /* Few at a time: the acks of the next ones find the record that waits. */
     for (i = 0; i < MANY; i += 10) fb_deliver_numbered(fd, sub, 1 + (uint64_t)i, 10);
     fb_sleep(200);

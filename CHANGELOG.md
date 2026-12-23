@@ -11,29 +11,26 @@ The client was compared with the hardened Rust client, fault by fault. It lost
 messages, acks and replies under load, and could wait for ever. Every fault below
 has a test that failed before.
 
-### Upgrade services in this order
+### After an upgrade of a service
 
-Every instance of a service used to leave two consumers of its own in the broker.
-All instances share two now, and the broker does not take the new ones next to
-the old: while an old reply consumer is there, `arbitro_service_create` returns
-`ARBITRO_ERR_BROKER` (`arbitro_client_errcode`: invalid consumer filter). So old
-and new instances of one service can not run at the same time.
-
-1. Stop all old instances of the service.
-2. Delete its old reply consumers, `_svc-<name>-reply-<n>`. `n` counted from 1 in
-   each process.
-3. Start the new version once.
-4. Only now delete the old `_svc-<name>-worker-<n>`. The new consumer goes on
-   where they were; without them it starts at the front, and all requests of the
-   last hour are handled again.
+Old and new instances of a service work side by side, so they can be replaced one
+at a time. Every instance used to leave two consumers of its own in the broker;
+all instances share two now. **Delete the old ones when the last old instance is
+gone and a new one has started.** The new consumer goes on where they were; without
+them it starts at the front, and all requests of the last hour are handled again.
 
 ```c
 char old[96];
-for (int n = 1; n <= 64; n++) {
-    snprintf(old, sizeof(old), "_svc-%s-reply-%d", "calc", n);
+for (int n = 1; n <= 64; n++) { // n counted from 1 in each process
+    snprintf(old, sizeof(old), "_svc-%s-worker-%d", "calc", n);
     arbitro_consumer_delete(c, "_svc-calc", old); // most of them are not there
+    snprintf(old, sizeof(old), "_svc-%s-reply-%d", "calc", n);
+    arbitro_consumer_delete(c, "_svc-calc", old);
 }
 ```
+
+Replies come in below `_svc.<name>._re.`; it was `_r.`. The reply address in a
+request says where, so nobody has to know.
 
 Clients that only send requests need none of this. The streams `_svc-rq-<...>`
 that they left, one for each client, can be deleted; there is one `_svc-rq` now.
