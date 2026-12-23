@@ -35,9 +35,8 @@ extern "C" {
 #define ARBITRO_ERR_STATE     -12
 #define ARBITRO_ERR_POOL      -13
 #define ARBITRO_ERR_AUTH      -14
-/* Transient: the kernel buffer is full on a non-blocking socket and NOTHING
-   of the frame was written. Retry the same call. Every other error is
-   terminal for the connection. */
+/* Transient: what waits to be sent leaves no room, and NOTHING of this call was
+   queued. Poll (or flush) and make the same call again. */
 #define ARBITRO_ERR_WOULDBLOCK -15
 
 #define ARBITRO_ACK_NONE      0
@@ -67,21 +66,20 @@ typedef struct arbitro_msg {
 typedef void (*arbitro_msg_cb)(arbitro_msg_t *msg, void *userdata);
 
 typedef struct arbitro_opts {
-    uint32_t connect_timeout_ms;
-    uint32_t request_timeout_ms;
+    uint32_t connect_timeout_ms;    /* TCP, TLS and the first bytes together */
+    uint32_t request_timeout_ms;    /* every call that waits for the broker */
+    /* The largest publish that does not wait, and how much of them is kept until
+       it leaves. A message that arrives may be larger: the client makes room. */
     uint32_t frame_buf_size;
     int      reconnect;
-    uint32_t reconnect_max;      /* 0 = retry forever (decorrelated jitter backoff) */
+    uint32_t reconnect_max;         /* 0 = retry forever (decorrelated jitter backoff) */
     uint32_t reconnect_delay_ms;
-    uint32_t keepalive_interval_ms; /* 0 disables client-initiated Ping */
-    uint32_t keepalive_timeout_ms;  /* 0 disables Pong-staleness watchdog */
+    uint32_t keepalive_interval_ms; /* silence before a Ping; 0 = never */
+    uint32_t keepalive_timeout_ms;  /* silence after it that ends the connection; 0 = never */
 
-    /* SO_SNDBUF request, applied right after connect. There is no user-space
-       send queue in this client, so this is what decides how much unsent
-       data can pile up before arbitro_publish starts returning
-       ARBITRO_ERR_WOULDBLOCK on a non-blocking socket. 0 = leave the OS
-       default alone. The kernel may round or cap it (Linux doubles it), so
-       treat it as a request, not a guarantee -- never read it back and assert on it. */
+    /* SO_SNDBUF request, applied right after connect. 0 = leave the OS default
+       alone. The kernel may round or cap it (Linux doubles it), so treat it as
+       a request, not a guarantee -- never read it back and assert on it. */
     uint32_t send_buf_size;
 
     /* Bearer token sent once, right after Hello, and again on every reconnect.
@@ -100,12 +98,32 @@ void arbitro_opts_init(arbitro_opts_t *opts);
 int  arbitro_client_connect(const char *host, uint16_t port,
                             const arbitro_opts_t *opts,
                             arbitro_client_t **out_client);
-void arbitro_client_close(arbitro_client_t *c);
+/* Sends what is queued, says goodbye, waits until the broker has read it all (at
+   most about two seconds) and frees the client. Anything but ARBITRO_OK means
+   that the last publishes and acks may not have arrived. */
+int  arbitro_client_close(arbitro_client_t *c);
 int  arbitro_client_is_connected(const arbitro_client_t *c);
+
+/* A client has no thread: it sends, receives, reconnects and runs the callbacks
+   inside these two, and inside the calls that wait for the broker. Use it from
+   one thread. Only arbitro_client_stop may be called from another one.
+
+   A callback may call anything; messages that arrive meanwhile are handed over
+   after it returns, never inside it.
+
+   ARBITRO_OK: something was handled. ARBITRO_ERR_TIMEOUT: nothing came. With
+   opts.reconnect a poll that dials may take connect_timeout_ms longer.
+   ARBITRO_ERR_BROKER: the broker did not open a subscription or a cron again
+   after a reconnect, and it is gone. Any other error: the connection is over
+   for good, and every call says so from now on. */
 int  arbitro_client_poll(arbitro_client_t *c, int timeout_ms);
 int  arbitro_client_run(arbitro_client_t *c);
 void arbitro_client_stop(arbitro_client_t *c);
+
+/* Publishes, acks and nacks leave in the order of the calls, together, when the
+   client polls or waits, or when the buffer is full. This sends them now. */
 int  arbitro_client_flush(arbitro_client_t *c);
+/* The same as arbitro_client_flush: there is one queue for everything. */
 int  arbitro_client_flush_acks(arbitro_client_t *c);
 int  arbitro_client_flush_nacks(arbitro_client_t *c);
 
@@ -338,11 +356,7 @@ typedef struct {
     uint64_t last_pong_rtt_ns;  /* 0 = no pong observed yet */
     uint32_t active_subs;
     uint32_t pending_requests;
-    uint64_t acks_deferred;     /* recorded into the ackrel hot tier */
-    uint64_t acks_confirmed;    /* purged after AckStateRep/AckBatchResp */
-    uint64_t acks_expired;      /* server reported below_retention */
-    /* Cold-tier (ack durability across process restart) is out of scope
-       for this client — see README-ackrel.md. */
+    uint64_t unknown_frames;    /* a broker newer than this client; they are skipped */
 } arbitro_metrics_t;
 
 void arbitro_client_metrics(const arbitro_client_t *c, arbitro_metrics_t *out);
@@ -352,14 +366,21 @@ typedef struct {
     uint32_t pending_slots_in_use;
     uint32_t waiters_in_use;
     uint32_t stream_cache_entries;
-    uint32_t wr_buffered_bytes;
-    uint32_t ack_pending;
+    uint32_t wr_buffered_bytes;     /* queued and not sent */
+    uint32_t ack_pending;           /* acks among them */
 } arbitro_stats_t;
 
 void arbitro_client_stats(const arbitro_client_t *c, arbitro_stats_t *out);
 
 int  arbitro_client_ping(arbitro_client_t *c);
+/* For an event loop: a publish and a flush that find no room return
+   ARBITRO_ERR_WOULDBLOCK instead of waiting. Calls that need an answer of the
+   broker still wait for it. */
 int  arbitro_client_set_nonblock(arbitro_client_t *c, int enable);
+/* To poll for reading together with others. When it is ready, call
+   arbitro_client_poll(c, 0) until it returns ARBITRO_ERR_TIMEOUT: one read may
+   bring many messages. It changes with every reconnect, and is -1 while there
+   is no connection. */
 int  arbitro_client_fd(const arbitro_client_t *c);
 int  arbitro_stream_upsert(arbitro_client_t *c, const char *name,
                            const arbitro_stream_cfg_t *cfg,

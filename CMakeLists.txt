@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(arbitro-c
-    VERSION 0.2.2
+    VERSION 0.3.0
     LANGUAGES C
     DESCRIPTION "Single-file C client for the Arbitro message broker"
 )
@@ -43,7 +43,9 @@ target_compile_options(arbitro PRIVATE
 )
 
 if(ARBITRO_SANITIZERS)
-    target_compile_options(arbitro PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer)
+    # Without the second one a test that meets undefined behaviour still passes.
+    target_compile_options(arbitro PUBLIC -fsanitize=address,undefined
+        -fno-sanitize-recover=all -fno-omit-frame-pointer)
     target_link_options(arbitro PUBLIC -fsanitize=address,undefined)
 endif()
 
@@ -67,73 +69,41 @@ endif()
 
 if(ARBITRO_BUILD_TESTS)
     enable_testing()
+    find_package(Threads REQUIRED)
 
-    add_executable(unit_tests tests/unit_tests.c)
-    target_link_libraries(unit_tests PRIVATE arbitro)
-    add_test(NAME unit_tests COMMAND unit_tests)
-
-    add_executable(integration tests/integration.c)
-    target_link_libraries(integration PRIVATE arbitro)
-
-    add_executable(queue_integration tests/queue_integration.c)
-    target_link_libraries(queue_integration PRIVATE arbitro)
-
-    if(NOT WIN32)
-        find_package(Threads REQUIRED)
-        add_executable(service_integration tests/service_integration.c)
-        target_link_libraries(service_integration PRIVATE arbitro Threads::Threads)
+    # One program per file. unit_tests, connection, outgoing, phase10_reconnect
+    # and tls bring their own broker; the others need one at ARBITRO_ADDR.
+    file(GLOB ARBITRO_TEST_SOURCES
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/*.c
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/*.c)
+    if(WIN32)
+        list(FILTER ARBITRO_TEST_SOURCES INCLUDE REGEX "/unit_tests\\.c$")
     endif()
 
-    # tests/integration/ — one executable per file, each with its own main.
-    # These existed but were never referenced here, so ~85 test cases had
-    # never been compiled, let alone run. They all still build clean against
-    # the current API; the only thing missing was the wiring.
-    file(GLOB ARBITRO_PHASE_TESTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/*.c)
-    # alloc_hotpath interposes malloc via -Wl,--wrap, so it needs its own
-    # link line and cannot ride the generic loop.
-    list(REMOVE_ITEM ARBITRO_PHASE_TESTS
-         ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/alloc_hotpath.c)
-    foreach(phase_src ${ARBITRO_PHASE_TESTS})
-        get_filename_component(phase_name ${phase_src} NAME_WE)
-        add_executable(${phase_name} ${phase_src})
-        target_include_directories(${phase_name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
-        target_link_libraries(${phase_name} PRIVATE arbitro)
-        add_test(NAME ${phase_name} COMMAND ${phase_name})
+    foreach(test_src IN LISTS ARBITRO_TEST_SOURCES)
+        get_filename_component(test_name ${test_src} NAME_WE)
+        add_executable(${test_name} ${test_src})
+        target_include_directories(${test_name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+        target_link_libraries(${test_name} PRIVATE arbitro Threads::Threads)
+        # C only warns about a callback of the wrong shape, and then reads one
+        # struct at the offsets of another.
+        target_compile_options(${test_name} PRIVATE
+            $<$<C_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Werror -Wno-unused-parameter
+                -Werror=incompatible-pointer-types -Werror=implicit-function-declaration>
+            $<$<C_COMPILER_ID:MSVC>:/W4 /WX>)
+        # glibc hides usleep() under strict C99.
+        target_compile_definitions(${test_name} PRIVATE _DEFAULT_SOURCE)
+        add_test(NAME ${test_name} COMMAND ${test_name})
+        set_tests_properties(${test_name} PROPERTIES TIMEOUT 60)
     endforeach()
 
-    # C only warns when a function pointer of the wrong shape is passed, so a
-    # handler written against an older signature compiles and then reads one
-    # struct at another's offsets at runtime. That is exactly how the SEGV in
-    # arb__replyto_decode got in. Make it a hard error everywhere tests are
-    # built — a callback mismatch must never reach a broker again.
-    # The library builds with -Wall -Wextra -Wpedantic -Werror; tests get the
-    # same bar. A warning tolerated here is a bug the suite cannot see.
-    set(ARBITRO_TEST_WARNINGS
-        -Wall -Wextra -Werror -Wno-unused-parameter
-        -Werror=incompatible-pointer-types
-        -Werror=implicit-function-declaration)
-
-    foreach(t IN LISTS ARBITRO_PHASE_TESTS)
-        get_filename_component(tn ${t} NAME_WE)
-        target_compile_options(${tn} PRIVATE ${ARBITRO_TEST_WARNINGS})
-        # These tests call usleep(), which glibc hides under the strict C99
-        # the library itself is built with.
-        target_compile_definitions(${tn} PRIVATE _DEFAULT_SOURCE)
-    endforeach()
-    foreach(tn unit_tests integration queue_integration)
-        target_compile_options(${tn} PRIVATE ${ARBITRO_TEST_WARNINGS})
-    endforeach()
-
-    add_executable(alloc_hotpath tests/integration/alloc_hotpath.c)
-    target_include_directories(alloc_hotpath PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/tests
-        ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration)
-    target_link_libraries(alloc_hotpath PRIVATE arbitro)
-    target_link_options(alloc_hotpath PRIVATE
-        -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc)
-    target_compile_options(alloc_hotpath PRIVATE ${ARBITRO_TEST_WARNINGS})
-    target_compile_definitions(alloc_hotpath PRIVATE _DEFAULT_SOURCE)
-    add_test(NAME alloc_hotpath COMMAND alloc_hotpath)
+    if(NOT WIN32)
+        target_link_options(alloc_hotpath PRIVATE
+            -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc)
+    endif()
+    if(ARBITRO_TLS AND NOT WIN32)
+        target_link_libraries(tls PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+    endif()
 endif()
 
 # --- Examples ---
