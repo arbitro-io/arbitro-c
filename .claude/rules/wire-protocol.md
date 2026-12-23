@@ -58,6 +58,8 @@ relative to the client.
 | 0x020B | AckTerm          | client→server  |
 | 0x0301 | Subscribe        | client→server  |
 | 0x0302 | Unsubscribe      | client→server  |
+| 0x0303 | SubscribeBatch   | client→server  |
+| 0x0304 | RepSubscribeBatch | server→client |
 | 0x0401 | CreateStream     | client→server  |
 | 0x0402 | DeleteStream     | client→server  |
 | 0x0403 | GetStream (StreamInfo) | client→server |
@@ -72,9 +74,9 @@ relative to the client.
 | 0x0505 | ConsumerStats    | client→server  |
 | 0x0506 | PauseConsumer    | client→server  |
 | 0x0507 | ResumeConsumer   | client→server  |
-| 0x0601 | Ping             | server→client  |
-| 0x0602 | Pong             | client→server  |
-| 0x0605 | Disconnect       | server→client  |
+| 0x0601 | Ping             | both           |
+| 0x0602 | Pong             | both           |
+| 0x0605 | Disconnect       | both           |
 | 0x0701 | CreateCron       | client→server  |
 | 0x0702 | DeleteCron       | client→server  |
 | 0x0703 | ListCrons        | client→server  |
@@ -89,18 +91,12 @@ relative to the client.
 Reserved / deleted slots — do not reuse: `0x0102`, `0x0105`, `0x0106`,
 `0x0208`, `0x0209`, `0x0603`, `0x0604`, `0x0901..=0x0908`.
 
-The C client (`arbitro.c`) currently implements the hot-path subset
-(`ARB_ACT_*` macros at `arbitro.c:51-80`) plus the cold-path management
-codes it needs (Subscribe, CreateStream/DeleteStream/StreamInfo/
-ListStreams/PurgeStream/DrainSubject/DeleteMessage,
-CreateConsumer/DeleteConsumer/ConsumerInfo/ListConsumers/PauseConsumer/
-ResumeConsumer). Cron (0x0701 CreateCron, 0x0702 DeleteCron, 0x0704
-CronFire, 0x0705 CronAck) is now implemented — `arbitro_cron_create` /
-`arbitro_cron_delete` with a fixed-size in-client registry and CronFire→
-CronAck dispatch in the read loop (see the Cron Frames section below).
-Workflow actions remain intentionally out of scope for an embeddable C
-client. AckState (0x0A01-0x0A04) is fully supported since Wave4a — see the
-ackrel section below.
+The C client implements the codes that have an `ARB_ACT_*` macro at the top of
+`src/arbitro.c`. It leaves out AckTerm and the AckState codes
+(0x0A01-0x0A04): they serve an ack store that outlives the process, which this
+client does not have. Workflows are out of scope for an embeddable C client. A
+frame with a code that the client does not know is skipped and counted in
+`metrics.unknown_frames`.
 
 ## Cron Frames
 
@@ -169,26 +165,35 @@ then N entries:
 [4:12]  seq           u64
 [12:14] subject_len     u16
 [14:16] reply_len       u16
-[16:20] data_len        u32
+[16:20] data_len        u32  — subject + reply_to + payload together
 [20:24] subscription_id u32
-[24:..]  subject[subject_len] + reply_to[reply_len] + payload[data_len]
+[24:..]  subject[subject_len] + reply_to[reply_len] + payload[the rest of data_len]
 ```
 
-## Ack Body
+## BatchAck / BatchNack Body
 
-```
-[0:4]  consumer_id   u32
-[4:8]  subject_hash  u32  — echo from delivery, not computed by client
-[8:16] ack_seq       u64
-```
-
-## BatchAck Body
+The client sends no other ack frames: a single ack is a batch of one.
 
 ```
 [0:4]  consumer_id  u32
 [4:8]  count        u32
-[8:..]  N × [seq:u64][subject_hash:u32][pad:u32]
+[8:..]  N × [seq:u64][subscription_id:u32][pad:u32]        BatchAck
+        N × [seq:u64][subscription_id:u32][delay_ms:u32]   BatchNack
 ```
+
+`subscription_id` is the one of the delivery, see above.
+
+## Replies
+
+RepOk body: `[value u64]` (a sequence, an id or a count), or nothing. RepError
+body: `[ref_seq u64][code u16][pad 6]`, codes as in `arbitro-proto/src/error.rs`
+(`ARBITRO_ERRCODE_*`). The header's `seq` is the one of the request. The broker
+answers every publish, also those that nobody waits for.
+
+ListStreams and ListConsumers take `offset` and `limit`, and come back under
+their own action code: `[count u32]`, then `[id u32][name_len u16][name]` for each
+stream, or `[id u32][stream u32][queue u32][paused u8]` for each consumer. A page
+with fewer than `limit` entries is the last.
 
 ## Cold Path JSON
 
@@ -197,7 +202,7 @@ Field values that are `Vec<u8>` in Rust serialize as **arrays of numbers**, not 
 {"name":[111,114,100,101,114,115],"filter":[111,114,100,101,114,115,46,62]}
 ```
 
-The C client must emit this format. No JSON parsing is needed (replies are binary RepOk/RepError).
+The C client must emit this format. Only RepSubscribeBatch comes back as JSON; all other replies are binary.
 
 ## Reply-to Encoding (for Service/RPC)
 

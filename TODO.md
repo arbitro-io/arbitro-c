@@ -10,11 +10,19 @@ Single-file C99 client for the Arbitro message broker. Two deliverable files: `i
 - All wire integers are **little-endian**. Frame header is 16 bytes.
 - Public API: `arbitro_<noun>_<verb>()`, types `arbitro_<noun>_t`, constants `ARBITRO_<NAME>`. Errors: `int`, `ARBITRO_OK == 0`, failures `< 0`.
 - No comments unless the WHY is non-obvious. Functions ≤ 40 lines.
-- Wire source of truth: `arbitro-proto` crate in the broker repo (NOT `.claude/rules/wire-protocol.md`, which was found stale — see Phase 9).
+- Wire source of truth: `arbitro-proto` crate in the broker repo; `.claude/rules/wire-protocol.md` is a copy, checked against it on 2026-12-23.
 
 ---
 
-## Status snapshot (2026-07-05)
+## Open (2026-12-23)
+
+- [ ] [M] CI runs `unit_tests` and `tests/integration.c` only. The other 16 programs of `ctest` (20 s) never run there — `.github/workflows/ci.yml`
+- [ ] [S] `tests/perf/bench_gates.sh` can not fail: `source bench_baseline.txt` overwrites the measured numbers with the baseline, and it needs a folder that nothing makes
+- [ ] [S] macOS: `src/arbitro.c` defines `_POSIX_C_SOURCE` and not `_DARWIN_C_SOURCE`, which may hide `SO_NOSIGPIPE`; a write to a closed connection could then raise `SIGPIPE`. Not tried, there was no Mac
+- [ ] [S] `arbitro_consumer_create` cuts `max_inflight` over 65,535 to 65,535 without a word; `arbitro_service_create` refuses it
+- [ ] [M] Native Windows: the unit tests pass with MSVC `/W4 /WX`, and a round trip of 100,000 messages worked by hand. The integration tests need POSIX
+
+## Status snapshot (2026-07-05, history)
 
 **Working end-to-end against the Docker broker (verified by probes):**
 - Connect, hello handshake, standard + envelope frame parse
@@ -154,7 +162,7 @@ Single-file C99 client for the Arbitro message broker. Two deliverable files: `i
 ### P1 — Build / CI (1/2, 1 deferred)
 
 - [x] [S] `#define _POSIX_C_SOURCE 200112L` at top of `arbitro.c`; shared lib now builds on WSL — `src/arbitro.c:1-5`
-- [ ] [S] Regenerate `.claude/rules/wire-protocol.md` from `arbitro-proto` — DEFERRED to CI job
+- [x] [S] Bring `.claude/rules/wire-protocol.md` in line with `arbitro-proto`
 
 ### P2 — API completeness (3/3 DONE)
 
@@ -164,7 +172,7 @@ Single-file C99 client for the Arbitro message broker. Two deliverable files: `i
 
 ### P2 — Test coverage gaps (8/8 DONE — 8/8 pass)
 
-`tests/integration/phase9_p2.c` — all pass against Docker broker AND under ASan+UBSan.
+They were in `tests/integration/phase9_p2.c`; what it tested is in `service.c`, `phase10_mgmt_svc.c` and `phase10_edge.c` now.
 
 ### P3 — Nice-to-have (3/3 DONE)
 
@@ -175,16 +183,16 @@ Single-file C99 client for the Arbitro message broker. Two deliverable files: `i
 ### P0 — Independent verification (3/5, 2 BLOCKED)
 
 - [ ] [L] **BLOCKED** — External audit by second agent / `code-review ultra` — requires user-triggered cloud review, not runnable in-band from this session
-- [x] [M] Fuzz frame parser — `tests/fuzz/fuzz_frame.c` — libFuzzer+ASan+UBSan, 37,588,237 exec/30s, 0 crash/OOB/error
-- [x] [M] ASan+UBSan probes — build-asan/, 0 findings on `cap_probe`, `service_probe`, `phase9_p2` (8/8 pass)
+- [x] [M] Fuzz the reader and the dispatcher — `tests/fuzz/fuzz_frame.c` — libFuzzer+ASan+UBSan, 1.66 million inputs in 90 s on 8 cores, nothing found (until 2026-12 it fuzzed a copy of the parser)
+- [x] [M] ASan+UBSan and TSan — all 18 programs of `ctest` clean
 - [x] [M] Valgrind — 0 bytes definitely lost on `service_probe` (272B possibly lost = thread stack, expected)
-- [ ] [L] **BLOCKED** — Windows MSVC `/W4 /WX` + macOS clang — requires Windows CI runner / macOS machine, not accessible from this session
+- [ ] [L] **BLOCKED** — macOS clang — requires a Mac (Windows: see Open)
 
 ---
 
 ## Phase 10 — Full test coverage matrix (needed for production-grade)
 
-Phase 7 marks "unit + integration tests" done, but reviewing what actually exists vs what a robust client requires, most feature-level tests are **absent**. The 4 hand-written probes (`bench_limits`, `cap_probe`, `service_probe`, `delayed_probe`) prove the happy path only. Below is the exhaustive matrix a robust client must pass. Each entry is one test case unless noted; group into `tests/integration/` files by area.
+This is the plan of 2026-07, kept for its list of cases. The boxes were never ticked: which cases exist is in the coverage summary below, and the tests carry the numbers of this matrix.
 
 ### 10.1 — Publish family (against broker)
 
@@ -329,48 +337,39 @@ Phase 7 marks "unit + integration tests" done, but reviewing what actually exist
 
 ---
 
-## Coverage summary (updated after dony run)
+## Coverage summary (2026-12-23)
 
-| Category | Tests needed | Written | Pass | Fail | Skip |
-|---|---:|---:|---:|---:|---:|
-| Publish family (10.1) | 15 | 15 | 12 | 3 | 0 |
-| Subscribe / deliver (10.2) | 15 | 15 | 8 | 7 | 0 |
-| Ack / Nack (10.3) | 8 | 8 | 7 | 0 | 1 |
-| Stream mgmt (10.4) | 11 | 11 | 7 | 4 | 0 |
-| Consumer mgmt (10.5) | 7 | 7 | 2 | 3 | 2 |
-| Service / RPC (10.6) | 11 | 11 | 10 | 0 | 1 |
-| Reconnect (10.7) | 6 | 0 | 0 | 0 | 6 |
-| Lifecycle / edge (10.8) | 7 | 7 | 5 | 2 | 0 |
-| Adversarial (10.9) | 9 | 9 | 2 | 0 | 7 |
-| Performance regression (10.10) | 4 | 0 | 0 | 0 | 4 |
-| Valgrind / ASan (10.11) | 5 | 3 | 3 | 0 | 2 |
-| Platform matrix (10.12) | 7 | 2 | 2 | 0 | 5 |
-| **Total** | **105** | **88** | **58** | **19** | **28** |
+`ctest` runs 18 programs in about 20 s and all pass, also with the sanitizers.
 
-**Tests written:** `tests/integration/phase9_p2.c`, `phase10_core.c`, `phase10_publish.c`, `phase10_sub_ack.c`, `phase10_mgmt_svc.c`, `phase10_edge.c`, `tests/fuzz/fuzz_frame.c`.
-
-**Real gaps surfaced by tests (client/broker bugs, not test bugs):**
-1. `publish_sync_with_id` dedup path — 2nd call returns `ERR_BROKER` (needs Rust cross-check of RepOk-on-duplicate shape)
-2. Consumer `filter` / `group` / `deliver_mode` / `deliver_policy` fields not honored by broker — likely JSON serialization bug in client cold-path
-3. 5 mgmt cold-path RPCs return `ERR_BROKER` (drain, message_delete, consumer_info, consumer_delete, consumer_list) — likely wrong action code or JSON body
-4. 7 public APIs SEGV on NULL client → NULL guards added this session (verify with re-run)
-5. `stream_upsert` accepts 100-char names silently → length bounds check added
+| Category | Where | Missing |
+|---|---|---|
+| Publish family (10.1) | `phase10_publish.c`, `management.c` | — |
+| Subscribe / deliver (10.2) | `phase10_sub_ack.c`, `fanout_siblings.c`, `subscribe_batch.c` | 10.2.8: no broker has a delivery cap |
+| Ack / Nack (10.3) | `phase10_sub_ack.c`, `outgoing.c` | — |
+| Stream mgmt (10.4) | `phase10_mgmt_svc.c`, `management.c` | — |
+| Consumer mgmt (10.5) | `phase10_mgmt_svc.c`, `management.c` | — |
+| Service / RPC (10.6) | `phase10_mgmt_svc.c`, `service.c`, `service_integration.c` | — |
+| Reconnect (10.7) | `phase10_reconnect.c` | — |
+| Lifecycle / edge (10.8) | `phase10_edge.c`, `connection.c` | 10.8.7: there is no pull mode |
+| Adversarial (10.9) | `connection.c`, `unit_tests.c`, `phase10_edge.c`, `tests/fuzz/` | — |
+| Performance regression (10.10) | — | all, see Open |
+| Valgrind / ASan (10.11) | `-DARBITRO_SANITIZERS=ON` for all programs | — |
+| Platform matrix (10.12) | CI: gcc, clang, macOS, MSVC, unit tests only | the rest |
 
 ---
 
 ## Explicit non-goals for v0.1 (documented parity gaps vs Go/TS clients)
 
 - **Workflow/Saga orchestration** — pure client-side layer over streams; heavy closure/state machinery is a poor fit for C99 v0.1.
-- **Cron scheduling** — same rationale; both re-evaluated after the core is benchmarked and stable.
 - **Typed codecs / lazy decode** — not applicable; C callers get raw byte views by design.
-- **Auth (0x0002)** — frame code reserved in constants; implement when the broker auth story lands.
+- **An ack store on disk** — a client without a thread and without files of its own; acks that did not leave come back as redeliveries.
 
 ## Cross-cutting verification checklist (apply to every PR)
 
-- [ ] Hot-path functions (`arbitro_publish*`, `arb__dispatch_batch`, `arbitro_msg_ack`, `arb__ack_flush`, `arbitro_msg_reply`) contain no `malloc`/`free`/`snprintf`/`strlen`.
+- [ ] Hot-path functions (`arbitro_publish*`, `arb__dispatch_batch_body`, `arbitro_msg_ack`, `arb__send_some`, `arbitro_msg_reply`) contain no `malloc`/`free`/`snprintf`/`strlen`; `alloc_hotpath` passes.
 - [ ] Every wire write goes through `arb__put_*` (no struct casts, no bitfields on wire data).
-- [ ] `subject_hash` is only ever ECHOED from a delivery, never computed.
+- [ ] An ack carries the subscription id of its delivery.
 - [ ] Read-loop msg_len offset branch (4 vs 8) covered by a unit test.
 - [ ] Builds clean with `-Wall -Wextra -Wpedantic -Werror` (GCC/Clang) and `/W4 /WX` (MSVC).
-- [ ] **NEW**: If the change touches wire encoding, cross-reference `arbitro-proto` NOT `.claude/rules/wire-protocol.md` (the doc is stale — Phase 9 P1 to regenerate).
-- [ ] **NEW**: If the change adds a new public API, add at least one integration test that exercises it against the Docker broker.
+- [ ] If the change touches wire encoding, check it against `arbitro-proto`, and correct `.claude/rules/wire-protocol.md` with it.
+- [ ] If the change adds a new public API, add at least one integration test that exercises it against a broker.

@@ -5,6 +5,130 @@ All notable changes to `arbitro-c` are documented here. Format follows
 independently of the broker and its sibling clients — it is younger, and its
 numbers do not track theirs.
 
+## [Unreleased]
+
+The client was compared with the hardened Rust client, fault by fault. It lost
+messages, acks and replies under load, and could wait for ever. Every fault below
+has a test that failed before.
+
+### Upgrade services in this order
+
+Every instance of a service used to leave two consumers of its own in the broker.
+All instances share two now, and the broker does not take the new ones next to
+the old: while an old reply consumer is there, `arbitro_service_create` returns
+`ARBITRO_ERR_BROKER` (`arbitro_client_errcode`: invalid consumer filter). So old
+and new instances of one service can not run at the same time.
+
+1. Stop all old instances of the service.
+2. Delete its old reply consumers, `_svc-<name>-reply-<n>`. `n` counted from 1 in
+   each process.
+3. Start the new version once.
+4. Only now delete the old `_svc-<name>-worker-<n>`. The new consumer goes on
+   where they were; without them it starts at the front, and all requests of the
+   last hour are handled again.
+
+```c
+char old[96];
+for (int n = 1; n <= 64; n++) {
+    snprintf(old, sizeof(old), "_svc-%s-reply-%d", "calc", n);
+    arbitro_consumer_delete(c, "_svc-calc", old); // most of them are not there
+}
+```
+
+Clients that only send requests need none of this. The streams `_svc-rq-<...>`
+that they left, one for each client, can be deleted; there is one `_svc-rq` now.
+
+### Breaking
+
+- `arbitro_client_close` returns an `int`. Anything but `ARBITRO_OK` means that
+  the last publishes and acks may not have arrived.
+- `arbitro_stream_delete` with `keep_data` other than 0 is `ARBITRO_ERR_ARG`. It
+  said ok and deleted the messages: no broker can keep them.
+- `arbitro_stream_upsert` and `arbitro_consumer_upsert` return every refusal of
+  the broker as `ARBITRO_ERR_BROKER`. They took each one for "it is there
+  already" and returned the id of whatever had the name: a stream whose filter
+  overlaps another one's looked like a success.
+- `arbitro_stream_exists` and `arbitro_consumer_exists` return an error when the
+  broker did not say yes or no, for example without the permission. That was 0.
+- A delay of more than 7 days is `ARBITRO_ERR_ARG`. The broker refused it later,
+  where nobody looked.
+- After the connection has ended for good every call returns the reason,
+  `ARBITRO_ERR_CLOSED` or `ARBITRO_ERR_AUTH`. `arbitro_publish` still said ok.
+- A call that waits when the connection breaks returns `ARBITRO_ERR_CLOSED` at
+  once, and not `ARBITRO_ERR_TIMEOUT` later.
+- `arbitro_service_create`: `max_inflight` is for all instances together, and more
+  than 65,535 is `ARBITRO_ERR_ARG`; so is a name of more than 58 characters.
+- A service reply that does not fit is `ARBITRO_ERR_TOOLARGE`, with its size in
+  `out_len`. It was cut, and ok.
+- Removed: `acks_deferred`, `acks_confirmed` and `acks_expired` in
+  `arbitro_metrics_t`. Acks are not put aside any more.
+- `arbitro_client_flush`, `arbitro_client_flush_acks` and
+  `arbitro_client_flush_nacks` do the same: they send all that is queued.
+
+### Added
+
+- `arbitro_client_errcode`: why the broker refused. All its codes are there as
+  `ARBITRO_ERRCODE_*`, and `arbitro_errcode_str` names them.
+- `arbitro_publish_delayed_with_id` and `arbitro_publish_delayed_sync_with_id`.
+- `arbitro_service_unhandle` takes a handler away.
+- `ARBITRO_MAX_DELAY_MS`, `ARBITRO_SERVICE_REPLY_MAX`, and
+  `arbitro_metrics_t.unknown_frames`.
+
+### Fixed — lost, repeated or late
+
+- Acks and nacks in a burst: of 50,000 acks with nacks among them 49,756 arrived,
+  and 100,000 in one go never came to an end.
+- Publishes, acks, nacks and an unsubscribe leave in the order of the calls. An
+  unsubscribe or a nack could overtake acks, and their messages came back.
+- `arbitro_client_close` lost what was sent last. It now waits until the broker
+  has read all of it, about two seconds at most.
+- Messages, and the first tick of a cron, that came before the reply to the
+  subscribe were dropped.
+- A second subscription on a consumer got the messages of the first one too, in a
+  queue.
+- After a reconnect all subscriptions and crons are opened again before anything
+  else happens. If that breaks it is tried again; it ended the client.
+- The wait between two attempts grew twice for a connection that broke while the
+  subscriptions were opened again. And a broker that accepts and hangs up was
+  dialled 54 times in 300 ms.
+
+### Fixed — hung or crashed
+
+- Every call has a deadline, also when the broker does not read, stops in the
+  middle of a frame, or says nothing during the TLS handshake.
+- A call that waits, inside a callback, returned `ARBITRO_ERR_PROTOCOL` when
+  messages were coming in. It works now; those messages are handed over after the
+  callback.
+- `arbitro_client_close` inside a callback, and a large publish that had to wait,
+  crashed.
+- `arbitro_client_stop` is heard during a reconnect, and when it comes before
+  `arbitro_client_run`.
+- A frame larger than `frame_buf_size` is received. It ended the connection.
+- 64 refused subscriptions used up all places; a subscribe that timed out stayed
+  open in the broker.
+- With TLS, two clients in one process shared the settings of the first one, its
+  CA as well.
+
+### Fixed — services
+
+- Two processes gave their instances the same number, so one could get the reply
+  to a request of the other. The number is random now.
+- A request that no handler is registered for was acked, and so it was lost. It
+  comes again after 250 ms, here or at another instance. So does one whose handler
+  failed: that came back at once, thousands of times a second.
+- `get` answers `get` and `get.<anything>`; `get.new` found no handler. Of several
+  that fit the longest name counts. A second handler for the same method takes the
+  place of the first; it was never called.
+- A request that the broker refuses, or whose service is destroyed, returns at
+  once. The deadline covers the whole call: with 100 ms it could take 5 seconds.
+- `arbitro_service_destroy` may be called inside a handler, and it does not end the
+  other instances on the same connection.
+
+### Fixed — lists
+
+- `arbitro_consumer_list` returned ids that no consumer has. Both lists stopped at
+  1,000 entries.
+
 ## [0.3.0] — 2026-08-17
 
 ### Added — `arbitro_subscribe_batch`: N subscriptions in one round-trip
