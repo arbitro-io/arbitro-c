@@ -121,10 +121,12 @@ that they left, one for each client, can be deleted; there is one `_svc-rq` now.
 - `arbitro_service_destroy` may be called inside a handler, and it does not end the
   other instances on the same connection.
 
-### Fixed — lists
+### Fixed — lists and streams
 
 - `arbitro_consumer_list` returned ids that no consumer has. Both lists stopped at
   1,000 entries.
+- A `max_age_ms` under 1,000 kept the messages for ever. It is rounded up to
+  seconds.
 
 ## [0.3.0] — 2026-08-17
 

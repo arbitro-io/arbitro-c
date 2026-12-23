@@ -100,6 +100,34 @@ static int only_not_found_means_not_there(void) {
     return 1;
 }
 
+static void answer_the_age(fake_broker_t *b) {
+    fb_frame_t f = {0};
+    int fd = fb_accept(b);
+    while (fb_next(fd, &f) == 0)
+        if (f.action == FB_CREATE_STREAM) fb_ok(fd, f.seq, fb_json_u32(&f, "max_age_secs"));
+    free(f.body);
+    close(fd);
+}
+
+/* The wire counts an age in seconds, and 0 is for ever. */
+static int an_age_is_rounded_up(void) {
+    static const uint32_t ages[][2] = {{0, 0}, {500, 1}, {2000, 2}};
+    fake_broker_t b;
+    arbitro_client_t *c;
+    int i;
+    fb_start(&b, answer_the_age, NULL);
+    c = fb_dial(&b, NULL);
+    for (i = 0; i < 3; i++) {
+        arbitro_stream_cfg_t s = stream_cfg();
+        uint32_t secs = 99;
+        s.max_age_ms = ages[i][0];
+        CHECK(arbitro_stream_create(c, "s", &s, &secs) == 0 && secs == ages[i][1], "%u ms: %u s", ages[i][0], secs);
+    }
+    arbitro_client_close(c);
+    fb_stop(&b);
+    return 1;
+}
+
 /* ── lists ────────────────────────────────────────────────────────────── */
 
 #define MANY 2500
@@ -378,6 +406,7 @@ int main(void) {
     fb_run("an upsert of a stream that is refused is an error", 5, refused_stream_upsert_is_an_error);
     fb_run("an upsert of a consumer that is refused is an error", 5, refused_consumer_upsert_is_an_error);
     fb_run("only 'not found' means that it is not there", 5, only_not_found_means_not_there);
+    fb_run("an age under a second is not for ever", 5, an_age_is_rounded_up);
     fb_run("lists go page by page", 5, lists_go_page_by_page);
     fb_run("a page that lies is an error", 5, a_page_that_lies_is_an_error);
     fb_run("the consumers in the list are those that were created", 5, listed_consumers_are_those_created);

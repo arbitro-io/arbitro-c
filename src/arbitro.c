@@ -2217,7 +2217,7 @@ int arbitro_stream_create(arbitro_client_t *c, const char *name,
     arb__json_field_text(&j, "filter", cfg->subject_filter);
     arb__json_field_u64(&j, "max_msgs", cfg->max_msgs);
     arb__json_field_u64(&j, "max_bytes", cfg->max_bytes);
-    arb__json_field_u64(&j, "max_age_secs", cfg->max_age_ms / 1000);
+    arb__json_field_u64(&j, "max_age_secs", cfg->max_age_ms / 1000 + (cfg->max_age_ms % 1000 != 0));
     arb__json_field_u32(&j, "replicas", cfg->replicas);
     arb__json_field_u32(&j, "journal_kind", (uint32_t)cfg->journal);
     arb__json_field_u32(&j, "retention", 0);

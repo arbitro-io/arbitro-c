@@ -251,10 +251,10 @@ arbitro_stream_cfg_t cfg = {
     .max_msgs = 1000000,
     .max_bytes = 1ULL << 30,
     .max_age_ms = 86400000,
-    .replicas = 1,
-    .journal = 1,
     .idempotency_window_ms = 5000,
 };
+
+// `replicas` and `journal` have no effect yet: a stream is kept on one node.
 
 // Takes the stream that is there, or makes it. arbitro_stream_upsert is the same.
 uint32_t stream_id;
