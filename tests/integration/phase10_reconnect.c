@@ -34,7 +34,7 @@ static void poll_for(arbitro_client_t *c, int ms) {
     while (fb_now() < end) arbitro_client_poll(c, 10);
 }
 
-/* How long it takes is up to the backoff, which is random. */
+/* The backoff is random: five waits that start at 20 ms take at most 7.3 s. */
 static int reconnected(arbitro_client_t *c) {
     uint64_t end = fb_now() + 8000;
     arbitro_metrics_t m = {0};

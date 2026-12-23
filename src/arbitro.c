@@ -3769,7 +3769,8 @@ static int arb__redial(arbitro_client_t *c, uint64_t until) {
                 return ARBITRO_OK;
             }
             if (c->ended) return c->ended;
-            if (c->connected) arb__hang_up(c);
+            if (!c->connected) continue; /* arb__lost has planned the next one */
+            arb__hang_up(c);
         }
         if (arb__out_of_redials(c)) return arb__end(c, ARBITRO_ERR_CONNECT);
         arb__plan_redial(c);
