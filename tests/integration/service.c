@@ -291,6 +291,23 @@ static int instances_leave_nothing_behind(void) {
     return 1;
 }
 
+/* Its window is part of the name, and all clients have to come to the same one. */
+static int without_a_window_it_has_the_default(void) {
+    live_t l;
+    char stream[64], worker[96];
+    int rc;
+    if (!start(&l, "szero")) return 0;
+    arbitro_service_destroy(l.svc);
+    l.svc = NULL;
+    rc = arbitro_service_create(l.c, l.name, 0, &l.svc);
+    CHECK(rc == 0, "service: %s", arbitro_err_str(rc));
+    snprintf(stream, sizeof(stream), "_svc-%s", l.name);
+    snprintf(worker, sizeof(worker), "%s-worker_1000x30000", stream);
+    CHECK(arbitro_consumer_exists(l.c, stream, worker) == 1, "no %s", worker);
+    end(&l);
+    return 1;
+}
+
 /* The consumer that each instance of a client up to 0.3 has for its replies. */
 static int older_instance(arbitro_client_t *c, const char *name, int number) {
     arbitro_consumer_cfg_t cfg = {0};
@@ -611,6 +628,7 @@ int main(void) {
     fb_run("a reply larger than its buffer is a failure", 5, a_reply_larger_than_its_buffer_is_a_failure);
     fb_run("a reply that does not fit is told", 5, a_reply_that_does_not_fit_is_told);
     fb_run("instances that come and go leave nothing behind", 10, instances_leave_nothing_behind);
+    fb_run("without a window it has the default", 5, without_a_window_it_has_the_default);
     fb_run("a new version starts next to an older one", 5, starts_next_to_older_ones);
     fb_run("clients that ask leave nothing behind", 5, clients_that_ask_leave_nothing_behind);
     fb_run("one ends and the other goes on", 10, one_ends_and_the_other_goes_on);

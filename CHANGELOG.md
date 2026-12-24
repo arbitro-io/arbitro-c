@@ -37,8 +37,11 @@ that they left, one for each client, can be deleted; there is one `_svc-rq` now.
 
 ### Breaking
 
-- With the new broker a `max_inflight` of 0 is 1000; it was no limit. More is up to
-  65,535. The same goes for a queue and a service.
+- A `max_inflight` of 0 is `ARBITRO_DEFAULT_MAX_INFLIGHT`, 1000, with an older broker
+  too; it was no limit. More is up to 65,535. The same goes for a queue and a
+  service. **Upgrade the broker first:** an older one refuses it with
+  `ARBITRO_ERRCODE_INVALID_CONSUMER_CONFIG` when the consumer was created without a
+  limit.
 - `arbitro_client_close` returns an `int`. Anything but `ARBITRO_OK` means that
   the last publishes and acks may not have arrived.
 - `arbitro_stream_delete` with `keep_data` other than 0 is `ARBITRO_ERR_ARG`. It

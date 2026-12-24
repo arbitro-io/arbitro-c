@@ -2263,6 +2263,14 @@ int arbitro_stream_delete(arbitro_client_t *c, const char *name, int keep_data) 
 /* Consumer management (cold path)                                            */
 /* ═══════════════════════════════════════════════════════════════════════════ */
 
+static uint32_t arb__window(const arbitro_consumer_cfg_t *cfg) {
+    /* 0 was no limit up to broker 0.8.0: with acks it is never sent. */
+    if (cfg->max_inflight == 0 && cfg->ack_policy != ARBITRO_ACK_NONE)
+        return ARBITRO_DEFAULT_MAX_INFLIGHT;
+    /* A u16 on the wire: a larger one comes back as an InternalError that says nothing. */
+    return cfg->max_inflight > 0xFFFF ? 0xFFFF : cfg->max_inflight;
+}
+
 static size_t arb__consumer_body(uint8_t *buf, size_t cap, uint32_t stream_id,
                                  const char *stream,
                                  const arbitro_consumer_cfg_t *cfg) {
@@ -2274,9 +2282,7 @@ static size_t arb__consumer_body(uint8_t *buf, size_t cap, uint32_t stream_id,
     arb__json_field_text(&j, "name", cfg->name);
     arb__json_field_text(&j, "group", arb__group_or_default(cfg->group, cfg->name, stream));
     arb__json_field_text(&j, "subject", cfg->filter);
-    /* A u16 on the wire: a larger one comes back as an InternalError that says nothing. */
-    arb__json_field_u32(&j, "max_inflight",
-                        cfg->max_inflight > 0xFFFF ? 0xFFFF : cfg->max_inflight);
+    arb__json_field_u32(&j, "max_inflight", arb__window(cfg));
     arb__json_field_u32(&j, "ack_policy", (uint32_t)cfg->ack_policy);
     arb__json_field_u32(&j, "deliver_policy", (uint32_t)cfg->deliver_policy);
     /* 0 is fanout on the wire, and a queue in a zero-initialised config. */
@@ -3493,6 +3499,8 @@ int arbitro_service_create(arbitro_client_t *c, const char *name,
     if (!c || !name || !name[0] || strlen(name) > ARB_SVC_NAME_MAX || max_inflight > 0xFFFF ||
         !out_svc)
         return ARBITRO_ERR_ARG;
+    /* Not only on the wire: it is part of the name that all clients agree on. */
+    if (!max_inflight) max_inflight = ARBITRO_DEFAULT_MAX_INFLIGHT;
     return arb__svc_new(c, name, max_inflight, 1, out_svc);
 }
 

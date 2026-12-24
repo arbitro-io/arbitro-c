@@ -526,8 +526,8 @@ ARB_TEST(test_consumer_body_group_never_empty) {
 /* deliver_mode defaulting (zero-init means Queue, fanout is opt-in)           */
 /* ═══════════════════════════════════════════════════════════════════════════ */
 
-static int arb__test_deliver_mode(const arbitro_consumer_cfg_t *cfg,
-                                  const char *stream) {
+static int arb__test_body_number(const arbitro_consumer_cfg_t *cfg,
+                                 const char *stream, const char *key) {
     uint8_t body[4096];
     char text[4097];
     const char *p;
@@ -535,11 +535,34 @@ static int arb__test_deliver_mode(const arbitro_consumer_cfg_t *cfg,
     if (blen == 0) return -1;
     memcpy(text, body, blen);
     text[blen] = '\0';
-    p = strstr(text, "\"deliver_mode\":");
+    p = strstr(text, key);
     if (!p) return -1;
-    p += strlen("\"deliver_mode\":");
+    p += strlen(key);
     if (*p < '0' || *p > '9') return -1;
-    return *p - '0';
+    return atoi(p);
+}
+
+static int arb__test_deliver_mode(const arbitro_consumer_cfg_t *cfg,
+                                  const char *stream) {
+    return arb__test_body_number(cfg, stream, "\"deliver_mode\":");
+}
+
+static int arb__test_window(int ack_policy, uint32_t max_inflight) {
+    arbitro_consumer_cfg_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.name = "worker-1";
+    cfg.ack_policy = ack_policy;
+    cfg.max_inflight = max_inflight;
+    return arb__test_body_number(&cfg, "orders", "\"max_inflight\":");
+}
+
+/* 0 was no limit up to broker 0.8.0, so a broker may never see one with acks. */
+ARB_TEST(test_consumer_body_always_has_a_window) {
+    ARB_ASSERT_EQ(arb__test_window(ARBITRO_ACK_EXPLICIT, 0), 1000);
+    ARB_ASSERT_EQ(arb__test_window(ARBITRO_ACK_EXPLICIT, 1), 1);
+    ARB_ASSERT_EQ(arb__test_window(ARBITRO_ACK_EXPLICIT, 70000), 65535);
+    ARB_ASSERT_EQ(arb__test_window(ARBITRO_ACK_NONE, 0), 0);
+    ARB_PASS();
 }
 
 ARB_TEST(test_consumer_body_defaults_to_queue) {

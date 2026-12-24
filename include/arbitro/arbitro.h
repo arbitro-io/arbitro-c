@@ -19,6 +19,7 @@ extern "C" {
 #define ARBITRO_ACK_BATCH_MAX      256
 #define ARBITRO_NACK_BATCH_MAX     256
 #define ARBITRO_PUBLISH_BATCH_MAX  256
+#define ARBITRO_DEFAULT_MAX_INFLIGHT 1000
 
 #define ARBITRO_OK             0
 #define ARBITRO_ERR_SOCKET    -1
