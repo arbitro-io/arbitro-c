@@ -5,7 +5,7 @@ All notable changes to `arbitro-c` are documented here. Format follows
 independently of the broker and its sibling clients — it is younger, and its
 numbers do not track theirs.
 
-## [Unreleased]
+## [0.4.0] — 2026-12-24
 
 The client was compared with the hardened Rust client, fault by fault. It lost
 messages, acks and replies under load, and could wait for ever. Every fault below
