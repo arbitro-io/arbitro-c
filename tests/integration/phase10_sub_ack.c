@@ -858,6 +858,41 @@ static void t_ack_after_unsubscribe_ignored(void) {
     arbitro_client_close(c);
 }
 
+typedef struct { int hits, rc[2], taken[2]; } twice_t;
+
+static void ack_sync_twice_cb(arbitro_msg_t *m, void *ud) {
+    twice_t *t = (twice_t *)ud;
+    arbitro_msg_t kept = *m;
+    t->rc[0] = arbitro_msg_ack_sync(&kept, &t->taken[0]);
+    t->rc[1] = arbitro_msg_ack_sync(&kept, &t->taken[1]);
+    t->hits++;
+}
+
+/* 24 */
+static void t_ack_sync_says_whether_the_broker_took_it(void) {
+    arbitro_client_t *c = connect_big();
+    arbitro_stream_cfg_t scfg={0}; arbitro_consumer_cfg_t ccfg={0};
+    uint32_t sid, cid;
+    uint64_t t0, pending = 99;
+    twice_t t = {0, {-1, -1}, {-1, -1}};
+    char n[64]; mk_name(n, sizeof(n), "aks");
+    T("10.3.10 ack_sync says whether the broker took it");
+    scfg.subject_filter = arb_slice(n);
+    arbitro_stream_upsert(c, n, &scfg, &sid);
+    ccfg.name="cAks"; ccfg.ack_policy=ARBITRO_ACK_EXPLICIT;
+    arbitro_consumer_create(c, n, &ccfg, &cid);
+    pub(c, sid, n, "a", NULL);
+    arbitro_subscribe(c, sid, cid, ack_sync_twice_cb, &t);
+    t0 = nowms();
+    while (t.hits < 1 && nowms() - t0 < 2000) arbitro_client_poll(c, 100);
+    arbitro_get_pending(c, cid, &pending);
+    if (t.hits == 1 && t.rc[0] == ARBITRO_OK && t.rc[1] == ARBITRO_OK &&
+        t.taken[0] == 1 && t.taken[1] == 0 && pending == 0) OK();
+    else FAIL("hits %d, rc %d %d, taken %d %d, pending %llu", t.hits, t.rc[0], t.rc[1],
+              t.taken[0], t.taken[1], (unsigned long long)pending);
+    arbitro_client_close(c);
+}
+
 int main(void) {
     printf("=== Phase 10.2 + 10.3 (subscribe/deliver + ack/nack) ===\n");
     t_subscribe_delivers_all_pending();
@@ -883,6 +918,7 @@ int main(void) {
     t_msg_copy_outlives_delivery();
     t_ack_unknown_seq_ignored();
     t_ack_after_unsubscribe_ignored();
+    t_ack_sync_says_whether_the_broker_took_it();
     printf("=== %d/%d passed (%d failed) ===\n", pass, total, fail);
     return fail ? 1 : 0;
 }

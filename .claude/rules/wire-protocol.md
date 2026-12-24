@@ -172,7 +172,9 @@ then N entries:
 
 ## BatchAck / BatchNack Body
 
-The client sends no other ack frames: a single ack is a batch of one.
+The client sends no other ack frames: a single ack is a batch of one. A BatchAck
+is answered only with the flag ACK_REQ (`arbitro_msg_ack_sync`): the RepOk says how
+many entries were in flight.
 
 ```
 [0:4]  consumer_id  u32

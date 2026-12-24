@@ -66,6 +66,9 @@ that they left, one for each client, can be deleted; there is one `_svc-rq` now.
 
 ### Added
 
+- `arbitro_msg_ack_sync`: an ack that waits until the broker has it, and says
+  whether the broker waited for it. It needs a broker that answers acks; an older
+  one does not, and the call times out. `arbitro_msg_ack` is as it was.
 - `max_buffered_bytes` in `arbitro_opts_t`: how much is held back while a callback
   waits for a reply. It was always 64 MiB, which is the default.
 - `arbitro_client_errcode`: why the broker refused. All its codes are there as

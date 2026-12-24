@@ -286,6 +286,16 @@ int  arbitro_cron_create(arbitro_client_t *c, const char *name,
 int  arbitro_cron_delete(arbitro_client_t *c, const char *name);
 
 int  arbitro_msg_ack(arbitro_msg_t *msg);
+/* An ack that waits until the broker has it. `*out_taken` (may be NULL) is 0 if
+   the broker did not wait for this ack: the message was acked before, or is to
+   be delivered again. After an error it is not known, and the call can be
+   repeated.
+
+   Every call is a round-trip, so one after the other is much slower than
+   arbitro_msg_ack. The broker writes the progress of a consumer down within
+   half a second: one that crashes before that may still deliver the message
+   again. A broker older than this call does not answer: ARBITRO_ERR_TIMEOUT. */
+int  arbitro_msg_ack_sync(arbitro_msg_t *msg, int *out_taken);
 int  arbitro_msg_nack(arbitro_msg_t *msg);
 int  arbitro_msg_nack_delay(arbitro_msg_t *msg, uint32_t delay_ms);
 int  arbitro_msg_reply(arbitro_msg_t *msg, const uint8_t *payload,

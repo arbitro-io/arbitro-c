@@ -178,6 +178,10 @@ void on_msg(arbitro_msg_t *msg, void *userdata) {
 }
 ```
 
+`arbitro_msg_ack` waits for nothing. `arbitro_msg_ack_sync(msg, &taken)` waits
+until the broker has the ack: `taken` is 0 if the message was acked before or is to
+be delivered again. Every call is a round-trip, so use it where you have to know.
+
 ```c
 arbitro_msg_owned_t kept = {0};
 arbitro_subscribe(c, stream_id, consumer_id, on_msg, &kept);

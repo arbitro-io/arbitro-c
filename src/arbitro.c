@@ -1988,6 +1988,12 @@ static int arb__batch_takes(const arbitro_client_t *c, uint16_t action, uint32_t
            arb__get_u32(b + ARB_HDR_LEN + 4) < ARBITRO_ACK_BATCH_MAX;
 }
 
+static void arb__settle_entry(uint8_t *e, const arbitro_msg_t *msg, uint32_t delay_ms) {
+    arb__put_u64(e + 0, msg->seq);
+    arb__put_u32(e + 8, msg->sub_id);
+    arb__put_u32(e + 12, delay_ms);
+}
+
 /* Acks and nacks in a row share a frame, and never wait: the order of the calls stays. */
 static int arb__settle(const arbitro_msg_t *msg, uint16_t action, uint32_t delay_ms) {
     arbitro_client_t *c = msg->client;
@@ -2010,9 +2016,7 @@ static int arb__settle(const arbitro_msg_t *msg, uint16_t action, uint32_t delay
         arb__put_u32(e + 4, 1);
         e += ARB_SETTLE_FIXED;
     }
-    arb__put_u64(e + 0, msg->seq);
-    arb__put_u32(e + 8, msg->sub_id);
-    arb__put_u32(e + 12, delay_ms);
+    arb__settle_entry(e, msg, delay_ms);
     /* Long before the frame of messages is worked off; an error is met again by the next turn. */
     if (count == ARBITRO_ACK_BATCH_MAX && c->connected) (void)arb__send_some(c);
     return ARBITRO_OK;
@@ -2026,6 +2030,25 @@ int arbitro_msg_ack(arbitro_msg_t *msg) {
     msg->client->m_acks_sent++;
     if (msg->client->wr_len > 0) msg->client->wr_acks++;
     return ARBITRO_OK;
+}
+
+int arbitro_msg_ack_sync(arbitro_msg_t *msg, int *out_taken) {
+    arbitro_client_t *c;
+    arb_pending_t *p;
+    uint64_t in_flight = 0;
+    uint8_t *b;
+    int rc;
+    if (!msg || !msg->client) return ARBITRO_ERR_ARG;
+    c = msg->client;
+    rc = arb__ask(c, ARB_ACT_BATCH_ACK, 0, ARB_SETTLE_FIXED + ARB_SETTLE_ENTRY, &p, &b);
+    if (rc != ARBITRO_OK) return rc;
+    arb__put_u32(b, msg->consumer_id);
+    arb__put_u32(b + 4, 1);
+    arb__settle_entry(b + ARB_SETTLE_FIXED, msg, 0);
+    c->m_acks_sent++;
+    rc = arb__answer(c, p, &in_flight);
+    if (rc == ARBITRO_OK && out_taken) *out_taken = in_flight > 0;
+    return arb__told(rc);
 }
 
 int arbitro_msg_nack_delay(arbitro_msg_t *msg, uint32_t delay_ms) {
