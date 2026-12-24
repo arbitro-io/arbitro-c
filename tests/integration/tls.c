@@ -104,10 +104,10 @@ static void relay(SSL *ssl, int client, int broker) {
     }
 }
 
-/* The client has to wait in the middle of a record. With less, Linux drops packets for seconds. */
+/* The client has to wait in the middle of a record. With SO_RCVBUF Linux drops packets for seconds. */
 static void little_room(int fd) {
     int room = 64 << 10;
-    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &room, sizeof(room));
+    setsockopt(fd, IPPROTO_TCP, TCP_WINDOW_CLAMP, &room, sizeof(room));
 }
 
 static void relay_script(fake_broker_t *front) {

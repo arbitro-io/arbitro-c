@@ -187,7 +187,12 @@ static int burst(int nack, int nonblock) {
     }
     CHECK(n.hits == MANY, "%d messages", n.hits);
     CHECK(n.failed == 0, "%d calls failed", n.failed);
-    arbitro_client_close(c);
+    /* Closing alone gives up after a second, and a slow machine needs more. */
+    while ((rc = arbitro_client_flush(c)) == ARBITRO_ERR_WOULDBLOCK && fb_now() < end)
+        arbitro_client_poll(c, 20);
+    CHECK(rc == ARBITRO_OK, "flush: %s", arbitro_err_str(rc));
+    rc = arbitro_client_close(c);
+    CHECK(rc == ARBITRO_OK, "close: %s", arbitro_err_str(rc));
     fb_stop(&b);
     if (nack) want /= 2;
     CHECK(m.log.acked == want, "%llu acks", (unsigned long long)m.log.acked);
