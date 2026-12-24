@@ -133,6 +133,60 @@ static int request_in_callback(void) {
     return 1;
 }
 
+#define HELD_STEP 65536
+#define HELD_STEPS 16
+
+static void deliver_a_backlog_before_the_reply(fake_broker_t *b) {
+    fb_frame_t f = {0};
+    fb_entry_t e = {7, 0, 1, "a.b", NULL, HELD_STEP};
+    uint8_t *data = (uint8_t *)calloc(1, HELD_STEP);
+    int fd = fb_accept(b), i;
+    e.data = data;
+    e.sub = fb_take_subscribe(fd, &f, 0);
+    fb_deliver_numbered(fd, e.sub, 100, 1);
+    if (fb_expect(fd, &f, FB_PUBLISH) == 0) {
+        for (i = 0; i < HELD_STEPS; i++, e.seq++) fb_deliver(fd, &e, 1);
+        fb_ok(fd, f.seq, 1);
+    }
+    while (fb_next(fd, &f) == 0) {}
+    free(data);
+    free(f.body);
+    close(fd);
+}
+
+typedef struct { int hits; int first_rc; } held_t;
+
+static void on_first_publish_and_wait(arbitro_msg_t *m, void *ud) {
+    held_t *h = (held_t *)ud;
+    uint64_t seq;
+    if (h->hits++ == 0)
+        h->first_rc = arbitro_publish_sync(m->client, 1, B("out"), 3, B("x"), 1, &seq);
+}
+
+static int reply_behind_a_backlog(size_t limit, int want) {
+    fake_broker_t b;
+    arbitro_opts_t o = opts_with(500);
+    arbitro_client_t *c;
+    held_t h = {0, 0};
+    int rc;
+    o.max_buffered_bytes = limit;
+    fb_start(&b, deliver_a_backlog_before_the_reply, NULL);
+    c = fb_dial(&b, &o);
+    CHECK(arbitro_subscribe(c, 1, 7, on_first_publish_and_wait, &h) == 0, "subscribe");
+    rc = poll_until(c, &h.hits, 1 + HELD_STEPS, 5000);
+    CHECK(rc == ARBITRO_OK, "poll: %s", arbitro_err_str(rc));
+    CHECK(h.first_rc == want, "the publish: %s", arbitro_err_str(h.first_rc));
+    CHECK(h.hits == 1 + HELD_STEPS, "%d of %d messages", h.hits, 1 + HELD_STEPS);
+    arbitro_client_close(c);
+    fb_stop(&b);
+    return 1;
+}
+
+static int backlog_over_the_limit(void) {
+    return reply_behind_a_backlog(HELD_STEP * 4, ARBITRO_ERR_TIMEOUT);
+}
+static int backlog_under_the_default(void) { return reply_behind_a_backlog(0, ARBITRO_OK); }
+
 /* ── a delivery that outruns the reply to its subscribe ───────────────── */
 
 static void deliver_then_answer(fake_broker_t *b) {
@@ -730,6 +784,8 @@ int main(void) {
     printf("=== connection ===\n");
     fb_run("a burst of publishes does not wait for a broker that waits for it", 20, publish_burst);
     fb_run("a request inside a callback keeps the messages behind it", 10, request_in_callback);
+    fb_run("a reply behind more than max_buffered_bytes is late", 10, backlog_over_the_limit);
+    fb_run("a reply behind less than that is not", 10, backlog_under_the_default);
     fb_run("messages before the reply to their subscribe", 10, delivery_before_reply);
     fb_run("a refused subscribe leaves nothing behind", 10, refused_subscribe);
     fb_run("a subscribe without an answer is taken back", 5, unanswered_subscribe);

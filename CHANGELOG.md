@@ -37,6 +37,8 @@ that they left, one for each client, can be deleted; there is one `_svc-rq` now.
 
 ### Breaking
 
+- With the new broker a `max_inflight` of 0 is 1000; it was no limit. More is up to
+  65,535. The same goes for a queue and a service.
 - `arbitro_client_close` returns an `int`. Anything but `ARBITRO_OK` means that
   the last publishes and acks may not have arrived.
 - `arbitro_stream_delete` with `keep_data` other than 0 is `ARBITRO_ERR_ARG`. It
@@ -64,6 +66,8 @@ that they left, one for each client, can be deleted; there is one `_svc-rq` now.
 
 ### Added
 
+- `max_buffered_bytes` in `arbitro_opts_t`: how much is held back while a callback
+  waits for a reply. It was always 64 MiB, which is the default.
 - `arbitro_client_errcode`: why the broker refused. All its codes are there as
   `ARBITRO_ERRCODE_*`, and `arbitro_errcode_str` names them.
 - `arbitro_publish_delayed_with_id` and `arbitro_publish_delayed_sync_with_id`.

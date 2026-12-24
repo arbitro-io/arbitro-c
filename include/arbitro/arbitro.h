@@ -96,6 +96,10 @@ typedef struct arbitro_opts {
     /* The largest publish that does not wait, and how much of them is kept until
        it leaves. A message that arrives may be larger: the client makes room. */
     uint32_t frame_buf_size;
+    /* Bytes of messages held back while a callback waits for a reply. Past them
+       the client stops reading, and the reply does not come either: give the
+       consumer a max_inflight whose messages fit in here. 0 = 64 MiB. */
+    size_t   max_buffered_bytes;
     int      reconnect;
     uint32_t reconnect_max;         /* 0 = retry forever (decorrelated jitter backoff) */
     uint32_t reconnect_delay_ms;
@@ -244,13 +248,13 @@ typedef struct {
 } arbitro_subject_limit_t;
 
 /* Zero-initialise for defaults: group falls back to the stream name, no
-   subject filter, broker-default redelivery deadline, unlimited in-flight.
+   subject filter, broker-default redelivery deadline, 1000 in flight.
    ack_policy is absent on purpose -- a work queue is always explicit-ack. */
 typedef struct {
     const char *group;
     const char *filter;
     uint32_t    ack_wait_ms;
-    uint32_t    max_inflight;   /* clamped to the u16 wire field */
+    uint32_t    max_inflight;   /* delivered and not acked; 0 = 1000, at most 65535 */
     uint8_t     deliver_policy;
     uint64_t    start_seq;      /* required when deliver_policy is ByStartSeq */
     const arbitro_subject_limit_t *subject_limits;
@@ -319,7 +323,7 @@ typedef struct {
     const char *group;
     int         ack_policy;
     int         fanout;         /* 0 = shared queue (default), 1 = all members get every message */
-    uint32_t    max_inflight;   /* clamped to the u16 wire field */
+    uint32_t    max_inflight;   /* delivered and not acked; 0 = 1000, at most 65535 */
     uint32_t    ack_wait_ms;
     /* RESERVED — not on the wire, has no effect.
        No client (Rust, Go, TS, C) serialises a delivery cap: the
@@ -551,7 +555,7 @@ typedef int (*arbitro_svc_handler)(const arbitro_request_t *req,
 /* Start the same service in as many processes and languages as you like: they
    share its requests, and each gets the replies to its own. `name` has at most
    58 characters. `max_inflight` is for all instances together, 0 to 65535, and
-   0 means no limit. */
+   0 means 1000. */
 int  arbitro_service_create(arbitro_client_t *c, const char *name,
                             uint32_t max_inflight,
                             arbitro_service_t **out_svc);

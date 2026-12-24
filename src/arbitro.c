@@ -458,7 +458,7 @@ static int arb__net_recv(arb_sock_t s, uint8_t *buf, size_t cap, size_t *n) {
 #define ARB_KEEP_BUF      ((size_t)4 << 20)
 /* What waits to be sent: a publish waits for room below frame_buf_size, an ack only here. */
 #define ARB_MAX_OUT       ((size_t)16 << 20)
-/* Messages held back while a callback or a publish waits; the reader stops here. */
+/* The default of max_buffered_bytes. */
 #define ARB_MAX_HELD      ((size_t)64 << 20)
 /* The largest publish that waits for its reply, whatever frame_buf_size is. */
 #define ARB_SYNC_FRAME    (ARB_HDR_LEN + 8 + ARBITRO_MAX_SUBJECT_LEN + 65536u)
@@ -557,6 +557,7 @@ struct arbitro_client {
     uint32_t     connect_timeout_ms;
     uint32_t     request_timeout_ms;
     uint32_t     frame_buf_size;
+    size_t       max_buffered_bytes;
     int          reconnect;
     uint32_t     reconnect_max;
     uint32_t     reconnect_delay_ms;
@@ -1206,7 +1207,7 @@ static uint64_t arb__keepalive_at(const arbitro_client_t *c) {
 static int arb__exchange(arbitro_client_t *c, int mode, uint64_t until) {
     int may_call = mode == ARB_CALLS && !c->in_callback;
     for (;;) {
-        int full = !may_call && c->rd_held - c->rd_off >= ARB_MAX_HELD, rc;
+        int full = !may_call && c->rd_held - c->rd_off >= c->max_buffered_bytes, rc;
         uint64_t now, next;
         /* First: what is written to a broker that has hung up is lost. */
         if (!full && !arb__has_frame(c, may_call)) {
@@ -3795,6 +3796,7 @@ static int arb__configure(arbitro_client_t *c, const char *host, uint16_t port,
     c->port                  = port;
     c->connect_timeout_ms    = opts->connect_timeout_ms;
     c->request_timeout_ms    = opts->request_timeout_ms;
+    c->max_buffered_bytes    = opts->max_buffered_bytes ? opts->max_buffered_bytes : ARB_MAX_HELD;
     c->reconnect             = opts->reconnect;
     c->reconnect_max         = opts->reconnect_max;
     c->reconnect_delay_ms    = opts->reconnect_delay_ms;

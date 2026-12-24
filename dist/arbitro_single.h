@@ -110,6 +110,10 @@ typedef struct arbitro_opts {
     /* The largest publish that does not wait, and how much of them is kept until
        it leaves. A message that arrives may be larger: the client makes room. */
     uint32_t frame_buf_size;
+    /* Bytes of messages held back while a callback waits for a reply. Past them
+       the client stops reading, and the reply does not come either: give the
+       consumer a max_inflight whose messages fit in here. 0 = 64 MiB. */
+    size_t   max_buffered_bytes;
     int      reconnect;
     uint32_t reconnect_max;         /* 0 = retry forever (decorrelated jitter backoff) */
     uint32_t reconnect_delay_ms;
@@ -258,13 +262,13 @@ typedef struct {
 } arbitro_subject_limit_t;
 
 /* Zero-initialise for defaults: group falls back to the stream name, no
-   subject filter, broker-default redelivery deadline, unlimited in-flight.
+   subject filter, broker-default redelivery deadline, 1000 in flight.
    ack_policy is absent on purpose -- a work queue is always explicit-ack. */
 typedef struct {
     const char *group;
     const char *filter;
     uint32_t    ack_wait_ms;
-    uint32_t    max_inflight;   /* clamped to the u16 wire field */
+    uint32_t    max_inflight;   /* delivered and not acked; 0 = 1000, at most 65535 */
     uint8_t     deliver_policy;
     uint64_t    start_seq;      /* required when deliver_policy is ByStartSeq */
     const arbitro_subject_limit_t *subject_limits;
@@ -333,7 +337,7 @@ typedef struct {
     const char *group;
     int         ack_policy;
     int         fanout;         /* 0 = shared queue (default), 1 = all members get every message */
-    uint32_t    max_inflight;   /* clamped to the u16 wire field */
+    uint32_t    max_inflight;   /* delivered and not acked; 0 = 1000, at most 65535 */
     uint32_t    ack_wait_ms;
     /* RESERVED — not on the wire, has no effect.
        No client (Rust, Go, TS, C) serialises a delivery cap: the
@@ -565,7 +569,7 @@ typedef int (*arbitro_svc_handler)(const arbitro_request_t *req,
 /* Start the same service in as many processes and languages as you like: they
    share its requests, and each gets the replies to its own. `name` has at most
    58 characters. `max_inflight` is for all instances together, 0 to 65535, and
-   0 means no limit. */
+   0 means 1000. */
 int  arbitro_service_create(arbitro_client_t *c, const char *name,
                             uint32_t max_inflight,
                             arbitro_service_t **out_svc);
@@ -1058,7 +1062,7 @@ static int arb__net_recv(arb_sock_t s, uint8_t *buf, size_t cap, size_t *n) {
 #define ARB_KEEP_BUF      ((size_t)4 << 20)
 /* What waits to be sent: a publish waits for room below frame_buf_size, an ack only here. */
 #define ARB_MAX_OUT       ((size_t)16 << 20)
-/* Messages held back while a callback or a publish waits; the reader stops here. */
+/* The default of max_buffered_bytes. */
 #define ARB_MAX_HELD      ((size_t)64 << 20)
 /* The largest publish that waits for its reply, whatever frame_buf_size is. */
 #define ARB_SYNC_FRAME    (ARB_HDR_LEN + 8 + ARBITRO_MAX_SUBJECT_LEN + 65536u)
@@ -1157,6 +1161,7 @@ struct arbitro_client {
     uint32_t     connect_timeout_ms;
     uint32_t     request_timeout_ms;
     uint32_t     frame_buf_size;
+    size_t       max_buffered_bytes;
     int          reconnect;
     uint32_t     reconnect_max;
     uint32_t     reconnect_delay_ms;
@@ -1806,7 +1811,7 @@ static uint64_t arb__keepalive_at(const arbitro_client_t *c) {
 static int arb__exchange(arbitro_client_t *c, int mode, uint64_t until) {
     int may_call = mode == ARB_CALLS && !c->in_callback;
     for (;;) {
-        int full = !may_call && c->rd_held - c->rd_off >= ARB_MAX_HELD, rc;
+        int full = !may_call && c->rd_held - c->rd_off >= c->max_buffered_bytes, rc;
         uint64_t now, next;
         /* First: what is written to a broker that has hung up is lost. */
         if (!full && !arb__has_frame(c, may_call)) {
@@ -4395,6 +4400,7 @@ static int arb__configure(arbitro_client_t *c, const char *host, uint16_t port,
     c->port                  = port;
     c->connect_timeout_ms    = opts->connect_timeout_ms;
     c->request_timeout_ms    = opts->request_timeout_ms;
+    c->max_buffered_bytes    = opts->max_buffered_bytes ? opts->max_buffered_bytes : ARB_MAX_HELD;
     c->reconnect             = opts->reconnect;
     c->reconnect_max         = opts->reconnect_max;
     c->reconnect_delay_ms    = opts->reconnect_delay_ms;

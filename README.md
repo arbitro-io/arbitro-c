@@ -313,6 +313,7 @@ arbitro_opts_init(&opts);
 opts.connect_timeout_ms = 5000;
 opts.request_timeout_ms = 5000;
 opts.frame_buf_size = 64 * 1024;
+opts.max_buffered_bytes = 64 << 20; // messages held while a callback waits for a reply
 opts.reconnect = 1;
 opts.reconnect_max = 10;       // attempts in a row; 0 = for ever
 opts.reconnect_delay_ms = 500; // grows with every failure, to 30 s at most
